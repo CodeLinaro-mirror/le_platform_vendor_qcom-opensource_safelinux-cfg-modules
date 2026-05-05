@@ -318,7 +318,6 @@ static void __exit dmaheap_exit(void)
 /*Register module initialization and cleanup functions*/
 module_init(dmaheap_init);
 module_exit(dmaheap_exit);
-
-MODULE_IMPORT_NS(DMA_BUF);
+MODULE_IMPORT_NS("DMA_BUF");
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Platform buffer share driver");

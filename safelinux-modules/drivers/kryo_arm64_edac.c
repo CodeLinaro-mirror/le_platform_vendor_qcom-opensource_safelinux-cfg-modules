@@ -702,7 +702,7 @@ out_mem:
 	return rc;
 }
 
-static int kryo_cpu_erp_remove(struct platform_device *pdev)
+static void kryo_cpu_erp_remove(struct platform_device *pdev)
 {
 	struct erp_drvdata *drv = dev_get_drvdata(&pdev->dev);
 	struct edac_device_ctl_info *edac_ctl = drv->edev_ctl;
@@ -713,7 +713,6 @@ static int kryo_cpu_erp_remove(struct platform_device *pdev)
 
 	edac_device_free_ctl_info(edac_ctl);
 
-	return 0;
 }
 
 static const struct of_device_id kryo_cpu_erp_match_table[] = {

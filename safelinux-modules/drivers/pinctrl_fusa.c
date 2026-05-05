@@ -13,6 +13,7 @@
 #include <linux/platform_device.h>
 #include <linux/types.h>
 #include <linux/iopoll.h>
+#include <linux/poll.h>
 
 #define CREATE_TRACE_POINTS
 #include "pinctrl_fusa_trace.h"
@@ -381,7 +382,7 @@ static struct platform_driver pinctrl_fusa_driver = {
 		.of_match_table = tlmm_fusa_of_match,
 	},
 	.probe = tlmm_fusa_probe,
-	.remove_new = tlmm_fusa_remove,
+	.remove = tlmm_fusa_remove,
 };
 
 module_platform_driver(pinctrl_fusa_driver);

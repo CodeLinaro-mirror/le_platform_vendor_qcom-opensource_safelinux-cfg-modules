@@ -79,14 +79,13 @@ static int virq_probe(struct platform_device *pdev)
         return 0;
 }
 
-static int virq_remove(struct platform_device *pdev)
+static void virq_remove(struct platform_device *pdev)
 {
         struct remote_irq_priv *priv = dev_get_drvdata(&pdev->dev);
 
         if (priv && priv->tz_node)
                 of_node_put(priv->tz_node);
         dev_info(&pdev->dev, "Virtual IRQ driver removed\n");
-        return 0;
 }
 
 static const struct of_device_id virq_of_match[] = {

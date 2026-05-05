@@ -48,9 +48,8 @@ static int apps_pinctrl_probe(struct platform_device *pdev)
 	return ret;
 }
 
-static int apps_pinctrl_remove(struct platform_device *pdev)
+static void apps_pinctrl_remove(struct platform_device *pdev)
 {
-	return 0;
 }
 
 static int apps_pinctrl_suspend(struct device *dev)

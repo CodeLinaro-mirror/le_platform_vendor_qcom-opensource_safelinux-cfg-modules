@@ -504,13 +504,12 @@ static int qcom_l3cc_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int qcom_l3cc_remove(struct platform_device *pdev)
+static void qcom_l3cc_remove(struct platform_device *pdev)
 {
 	struct qcom_l3cc_drv *drv = dev_get_drvdata(&pdev->dev);
 
 	misc_deregister(&drv->mdev);
 
-	return 0;
 }
 
 static const struct of_device_id qcom_l3cc_table[] = {

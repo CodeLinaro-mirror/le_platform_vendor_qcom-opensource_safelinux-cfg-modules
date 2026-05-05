@@ -69,9 +69,21 @@ struct kiumd_smmu_kgsl_ctx {
 	int ptselect;
 };
 
-enum iommu_dma_cookie_type {
-	IOMMU_DMA_IOVA_COOKIE,
-	IOMMU_DMA_MSI_COOKIE,
+enum iommu_dma_queue_type {
+	IOMMU_DMA_OPTS_PER_CPU_QUEUE,
+	IOMMU_DMA_OPTS_SINGLE_QUEUE,
+};
+
+struct iommu_dma_options {
+	enum iommu_dma_queue_type qt;
+	size_t		fq_size;
+	unsigned int	fq_timeout;
+};
+
+
+struct kiumd_iommu_dma_msi_cookie {
+        dma_addr_t msi_iova;
+        struct list_head msi_page_list;
 };
 
 /*
@@ -94,21 +106,25 @@ struct kiumd_dma_heap_attachment {
  */
 
 struct kiumd_iommu_dma_cookie {
-	enum iommu_dma_cookie_type      type;
+	struct iova_domain iovad;
+	struct list_head msi_page_list;
+	/* Flush queue */
 	union {
-		struct {
-			struct iova_domain      iovad;
-			struct iova_fq __percpu *fq;    /* Flush queue */
-			atomic64_t              fq_flush_start_cnt;
-			atomic64_t              fq_flush_finish_cnt;
-			struct timer_list       fq_timer;
-			atomic_t                fq_timer_on;
-		};
-		dma_addr_t              msi_iova;
+		struct iova_fq *single_fq;
+		struct iova_fq __percpu *percpu_fq;
 	};
-	struct list_head                msi_page_list;
-	struct iommu_domain             *fq_domain;
-	struct mutex			mutex;
+	/* Number of TLB flushes that have been started */
+	atomic64_t fq_flush_start_cnt;
+	/* Number of TLB flushes that have been finished */
+	atomic64_t fq_flush_finish_cnt;
+	/* Timer to regularily empty the flush queues */
+	struct timer_list fq_timer;
+	/* 1 when timer is active, 0 when not */
+	atomic_t fq_timer_on;
+	/* Domain for flush queue callback; NULL if flush queue not in use */
+	struct iommu_domain *fq_domain;
+	/* Options for dma-iommu use */
+	struct iommu_dma_options options;
 };
 
 /*
@@ -130,6 +146,11 @@ struct kiumd_iommu_group {
 	int id;
 	struct iommu_domain *default_domain;
 	struct iommu_domain *blocking_domain;
+	/*
+	 * During a group device reset, @resetting_domain points to the physical
+	 * domain, while @domain points to the attached domain before the reset.
+	 */
+	struct iommu_domain *resetting_domain;
 	struct iommu_domain *domain;
 	struct list_head entry;
 	unsigned int owner_cnt;
@@ -355,15 +376,16 @@ int init_and_allocate_iova(struct kmem_cache *addr_cache, struct device *dev,
 			   unsigned long fixed_iova, bool is_fixed_map);
 
 int kiumd_configure_dma_cookie(struct device *dev,
-			       enum iommu_dma_cookie_type cookie_type,
-			       dma_addr_t dma_addr);
+				     enum iommu_domain_cookie_type cookie_type,
+				     dma_addr_t dma_addr);
 
 bool check_ptselect(struct kiumd_user *kiusr);
 struct kiumd_iommu_dma_cookie *kiumd_get_dma_cookie(struct device *dev);
 
-int kiumd_set_dma_cookie_unlocked(struct kiumd_iommu_dma_cookie *cookie,
-				  enum iommu_dma_cookie_type type,
-				  dma_addr_t iova);
+int kiumd_set_dma_cookie_unlocked(struct iommu_domain *domain,
+                struct kiumd_iommu_dma_cookie *cookie,
+                enum iommu_domain_cookie_type type,
+                dma_addr_t iova);
 
 struct arm_smmu_domain *kiumd_get_smmu_domain(struct device *dev);
 
@@ -384,9 +406,11 @@ int kiumd_io_pgtable_hyp_assign_page(u32 *vmid, u64 page, u32 nr_acl_entries);
 
 int kiumd_io_pgtable_hyp_unassign_page(u32 *vmid, u64 page, u32 nr_acl_entries);
 
-int kiumd_set_dma_cookie(struct kiumd_iommu_dma_cookie *cookie,
-			 enum iommu_dma_cookie_type type,
-			 dma_addr_t iova);
+int kiumd_set_dma_cookie(struct iommu_domain *domain,
+                struct kiumd_iommu_dma_cookie *cookie,
+                enum iommu_domain_cookie_type type,
+                dma_addr_t iova);
+
 int set_allocated_iova(struct device *dev, unsigned long iova);
 
 void free_iova_range(struct kmem_cache *addr_cache,

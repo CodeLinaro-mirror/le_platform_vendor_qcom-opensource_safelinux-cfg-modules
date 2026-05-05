@@ -22,12 +22,13 @@
 #include <uapi/misc/scm_user_intf.h>
 #include <linux/firmware/qcom/qcom_tzmem.h>
 #include <linux/of_device.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/delay.h>
 #include <linux/version.h>
 
 #include "profiler.h"
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 33))
+#if (LINUX_VERSION_CODE == KERNEL_VERSION(6, 6, 33))
 #include <linux/firmware/qcom/qcom_scm_addon.h>
 #endif
 #define PROFILER_DEV			"profiler"
@@ -97,9 +98,10 @@ static int bw_profiling_command(const void *req)
 	case TZ_BW_SVC_START_ID:
 	case TZ_BW_SVC_GET_ID:
 	case TZ_BW_SVC_STOP_ID:
+		pr_err("Invalid response buffer pointer\n");
 		/* Send the command to TZ */
-		ret = qcom_scm_ddrbw_profiler(qcom_tzmem_to_phys(req_ptr), req_size,
-				qcom_tzmem_to_phys(req_ptr) + req_size, rsp_size);
+		//ret = qcom_scm_ddrbw_profiler(qcom_tzmem_to_phys(req_ptr), req_size,
+		//		qcom_tzmem_to_phys(req_ptr) + req_size, rsp_size);
 		break;
 	default:
 		pr_err("cmd_id %d is not supported.\n",
@@ -544,9 +546,8 @@ exit_unreg_chrdev_region:
 	return rc;
 }
 
-static int bwprofiler_remove(struct platform_device *pdev)
+static void bwprofiler_remove(struct platform_device *pdev)
 {
-	return 0;
 }
 
 static const struct conf_data seca_ddr_info = {

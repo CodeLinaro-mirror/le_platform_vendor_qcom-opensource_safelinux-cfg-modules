@@ -22,6 +22,7 @@
 #include <linux/string.h>
 #include <linux/xarray.h>
 #include <linux/pm_runtime.h>
+#include <linux/platform_device.h>
 
 #define CREATE_TRACE_POINTS
 #include "safelinux_modules_trace.h"
@@ -150,7 +151,7 @@ static irqreturn_t umd_kgsl_irq_handler(int irq, void *dev_id)
 	ctx->irq_masked = true;
 
 	if (ctx->eventfd_ctx)
-		eventfd_signal(ctx->eventfd_ctx, 1);
+		eventfd_signal(ctx->eventfd_ctx);
 
 	return IRQ_HANDLED;
 }
@@ -703,12 +704,12 @@ static int umd_platform_fixed_iova_control(char __user *arg, struct umd_kgsl_dat
 		return -EFAULT;
 
 	if (iovausr.iova_flag == KGSL_SMMU_GLOBALPT_FIXED_ADDR_CLEAR)
-		cookie_type = IOMMU_DMA_IOVA_COOKIE;
+		cookie_type = IOMMU_COOKIE_DMA_IOVA;
 	else
-		cookie_type = IOMMU_DMA_MSI_COOKIE;
+		cookie_type = IOMMU_COOKIE_DMA_MSI;
 
 	if (iovausr.iova_flag == KGSL_SMMU_GLOBALPT_FIXED_ADDR_SET) {
-		cookie_type = IOMMU_DMA_MSI_COOKIE;
+		cookie_type = IOMMU_COOKIE_DMA_MSI;
 		iova_usr = iovausr.iova;
 	}
 
@@ -725,6 +726,7 @@ static int kiumd_mmio_iommu_map(struct kiumd_smmu_mmio_map *kiusr,
 				struct resource *res)
 {
 	struct kiumd_iommu_dma_cookie *cookie;
+	struct iommu_domain *domain;
 	int ret, retval = 0;
 	dma_addr_t dma_addr;
 	u64 addr, size;
@@ -733,14 +735,15 @@ static int kiumd_mmio_iommu_map(struct kiumd_smmu_mmio_map *kiusr,
 	size = resource_size(res);
 
 	cookie = kiumd_get_dma_cookie(dev);
-	if (!cookie) {
+	domain = kiumd_iommu_get_dma_domain(dev);
+	if (!cookie || !domain) {
 		pr_err("%s:cookie not found\n", __func__);
 		return -EINVAL;
 	}
 
 	if (kiusr->fixed_iova) {
 		mutex_lock(&cookie->mutex);
-		ret = kiumd_set_dma_cookie(cookie, IOMMU_DMA_MSI_COOKIE, kiusr->iova);
+		ret = kiumd_set_dma_cookie(domain, cookie, IOMMU_COOKIE_DMA_MSI, kiusr->iova);
 		if (ret) {
 			mutex_unlock(&cookie->mutex);
 			return -EINVAL;
@@ -750,7 +753,7 @@ static int kiumd_mmio_iommu_map(struct kiumd_smmu_mmio_map *kiusr,
 	dma_addr = dma_map_resource(dev, addr, size, 0, 0);
 	ret = dma_mapping_error(dev, dma_addr);
 	if (kiusr->fixed_iova) {
-		retval = kiumd_set_dma_cookie(cookie, IOMMU_DMA_IOVA_COOKIE, 0);
+		retval = kiumd_set_dma_cookie(domain, cookie, IOMMU_COOKIE_DMA_IOVA, 0);
 		mutex_unlock(&cookie->mutex);
 	}
 
@@ -935,7 +938,7 @@ static int umd_kgsl_dmabuf_unmap(char __user *arg, struct umd_kgsl_data *kgsl_da
 			IOVA_ZERO : sg_dma_address(smap->sgt_ptr->sgl);
 
 	if (smap->is_fixed_map) {
-		ret = kiumd_configure_dma_cookie(smap->dev, IOMMU_DMA_MSI_COOKIE,
+		ret = kiumd_configure_dma_cookie(smap->dev, IOMMU_COOKIE_DMA_MSI,
 									dma_addr);
 		if (ret)
 			return -ENODEV;
@@ -1654,6 +1657,5 @@ static void __exit gpu_parent_module_exit(void)
 module_init(gpu_parent_module_init);
 module_exit(gpu_parent_module_exit);
 
-MODULE_IMPORT_NS(DMA_BUF);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("KGSL platform driver for interrupts, memory, iommu and DMA configuration");

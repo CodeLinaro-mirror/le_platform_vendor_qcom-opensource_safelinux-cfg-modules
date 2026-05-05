@@ -1527,13 +1527,13 @@ static int qcom_uscmi_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int qcom_uscmi_remove(struct platform_device *pdev)
+static void qcom_uscmi_remove(struct platform_device *pdev)
 {
 	struct qcom_uscmi_dev *uscmi = platform_get_drvdata(pdev);
 	int i;
 
 	if (!uscmi)
-		return 0;
+		return;
 
 	/* Remove debugfs entries first */
 	uscmi_debugfs_exit(uscmi);
@@ -1560,7 +1560,6 @@ static int qcom_uscmi_remove(struct platform_device *pdev)
 	}
 
 	mutex_destroy(&uscmi->dev_lock);
-	return 0;
 }
 
 /**

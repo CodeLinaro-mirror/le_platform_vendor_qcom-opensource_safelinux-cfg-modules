@@ -106,17 +106,25 @@ struct kiumd_iommu_dma_cookie *kiumd_get_dma_cookie(struct device *dev)
  *
  * Return:  0 upon success and -EINVAL on failure
  */
-int kiumd_set_dma_cookie(struct kiumd_iommu_dma_cookie *cookie,
-			 enum iommu_dma_cookie_type type,
-			 dma_addr_t iova)
+
+int kiumd_set_dma_cookie(struct iommu_domain *domain,
+                                struct kiumd_iommu_dma_cookie *cookie,
+                                enum iommu_domain_cookie_type type,
+                                dma_addr_t iova)
 {
-	if (!cookie) {
+	if (!cookie || !domain) {
 		pr_err("%s:Unable to set cookie\n", __func__);
 		return -EINVAL;
 	}
 
-	cookie->type = type;
-	cookie->msi_iova = iova;
+	domain->cookie_type = type;
+	if (type == IOMMU_COOKIE_DMA_MSI) {
+		struct kiumd_iommu_dma_msi_cookie *msi_cookie = (struct kiumd_iommu_dma_msi_cookie *)domain->msi_cookie;
+		if (!msi_cookie)
+			iommu_get_msi_cookie(domain, iova);
+		else
+			msi_cookie->msi_iova = iova;
+	}
 
 	return 0;
 }
@@ -132,20 +140,20 @@ int kiumd_set_dma_cookie(struct kiumd_iommu_dma_cookie *cookie,
  *
  * Return: 0 upon success and -EINVAL on failure
  */
-int kiumd_set_dma_cookie_unlocked(struct kiumd_iommu_dma_cookie *cookie,
-				  enum iommu_dma_cookie_type type,
-				  dma_addr_t iova)
+
+int kiumd_set_dma_cookie_unlocked(struct iommu_domain *domain,
+                                struct kiumd_iommu_dma_cookie *cookie,
+                                enum iommu_domain_cookie_type type,
+                                dma_addr_t iova)
 {
 	int ret = 0;
 
-	if (!cookie) {
+	if (!cookie || !domain) {
 		pr_err("%s:Unable to set cookie\n", __func__);
 		return -EINVAL;
 	}
 
-	mutex_lock(&cookie->mutex);
-	ret = kiumd_set_dma_cookie(cookie, type, iova);
-	mutex_unlock(&cookie->mutex);
+	ret = kiumd_set_dma_cookie(domain, cookie, type, iova);
 	return ret;
 }
 
@@ -187,8 +195,8 @@ int kiumd_iommu_custom_iova_init(struct device *dev)
 	LIST_HEAD(resrvd);
 
 	//Print a warning and continue.
-	if (dma_set_max_seg_size(dev, (unsigned int) DMA_BIT_MASK(32)))
-		pr_err("%s:WARNING: max_segment size not set.\n", __func__);
+	if (dev->dma_parms)
+		dma_set_max_seg_size(dev, (unsigned int) DMA_BIT_MASK(32));
 
 	domain = kiumd_iommu_get_dma_domain(dev);
 	if (!domain) {
@@ -307,17 +315,21 @@ static int insert_iova(struct pgtable_map *pgtable_ctx,
 }
 
 int kiumd_configure_dma_cookie(struct device *dev,
-			       enum iommu_dma_cookie_type cookie_type,
-			       dma_addr_t dma_addr)
+				     enum iommu_domain_cookie_type cookie_type,
+				     dma_addr_t dma_addr)
 {
-	struct kiumd_iommu_dma_cookie *cookie = NULL;
-	int ret = 0;
+	struct kiumd_iommu_dma_cookie *cookie;
+	struct iommu_domain *domain;
+	int ret;
 
 	cookie = kiumd_get_dma_cookie(dev);
-	if (!cookie)
+	domain = kiumd_iommu_get_dma_domain(dev);
+	if (!cookie || !domain) {
+		pr_err("%s failed to get cookie\n", __func__);
 		return -EINVAL;
+	}
 
-	ret = kiumd_set_dma_cookie_unlocked(cookie, cookie_type, dma_addr);
+	ret = kiumd_set_dma_cookie_unlocked(domain, cookie, cookie_type, dma_addr);
 	if (ret) {
 		pr_err("%s %d failed to set cookie\n", __func__, __LINE__);
 		return -EINVAL;
@@ -339,6 +351,12 @@ static struct iova_domain *kiumd_get_iova_domain(struct device *dev)
 	}
 
 	cookie = (struct kiumd_iommu_dma_cookie *)domain->iova_cookie;
+	 if (!cookie) {
+               pr_err("%s: iova_cookie is NULL for device, domain not DMA-capable\n",
+                      __func__);
+               return NULL;
+       }
+
 	iovad = &cookie->iovad;
 
 	return iovad;
@@ -1067,7 +1085,7 @@ int set_kgsl_map_iova(struct kmem_cache *addr_cache, struct kiumd_ctx *kiumd_ctx
 	smap->kgsl_ctx.pt_id = kiusr.pt_id;
 	smap->kgsl_ctx.iova = iova;
 
-	ret = kiumd_configure_dma_cookie(dev, IOMMU_DMA_MSI_COOKIE, iova);
+	ret = kiumd_configure_dma_cookie(dev, IOMMU_COOKIE_DMA_MSI, iova);
 	if (ret) {
 		dev_err(dev, "Failed to set cookie for the GPU device\n");
 		(void)clear_kgsl_map_iova(addr_cache, kiumd_ctx, smap);
@@ -1100,16 +1118,18 @@ struct smmu_map_data *remove_smap(struct kiumd_ctx *ctx, int id)
 
 int set_allocated_iova(struct device *dev, unsigned long iova)
 {
-	struct kiumd_iommu_dma_cookie *cookie = NULL;
-	int ret = 0;
+	struct kiumd_iommu_dma_cookie *cookie;
+	struct iommu_domain *domain;
+	int ret;
 
 	cookie = kiumd_get_dma_cookie(dev);
-	if (!cookie) {
+	domain = kiumd_iommu_get_dma_domain(dev);
+	if (!cookie || !domain) {
 		pr_err("%s failed to get cookie\n", __func__);
 		return -EINVAL;
 	}
 
-	ret = kiumd_set_dma_cookie_unlocked(cookie, IOMMU_DMA_MSI_COOKIE, iova);
+	ret = kiumd_set_dma_cookie_unlocked(domain, cookie, IOMMU_COOKIE_DMA_MSI, iova);
 	if (ret)
 		pr_err("%s failed to set cookie\n", __func__);
 
@@ -1147,7 +1167,7 @@ int init_and_allocate_iova(struct kmem_cache *addr_cache, struct device *dev,
 
 	smap->is_fixed_map = true;
 	smap->iova_rb  = iova;
-	ret = kiumd_configure_dma_cookie(dev, IOMMU_DMA_MSI_COOKIE, iova);
+	ret = kiumd_configure_dma_cookie(dev, IOMMU_COOKIE_DMA_MSI, iova);
 	if (ret < 0) {
 		pr_err("%s: Failed to set the iova.\n", __func__);
 		free_allocated_iova(addr_cache, kiumd_ctx, iova);
@@ -1185,13 +1205,11 @@ u64 kiumd_get_dmabuf_size(int dmabuf_fd)
  */
 bool is_fixed_mapping(struct device *dev)
 {
-	struct kiumd_iommu_dma_cookie *cookie = NULL;
+	struct iommu_domain *domain;
 
-	cookie = kiumd_get_dma_cookie(dev);
-	if (cookie) {
-		if (cookie->type == IOMMU_DMA_MSI_COOKIE)
+	domain = kiumd_iommu_get_dma_domain(dev);
+	if (domain && domain->cookie_type == IOMMU_COOKIE_DMA_MSI)
 			return true;
-	}
 
 	return false;
 }

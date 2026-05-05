@@ -184,7 +184,7 @@ static int vdev_unmask_interrupt(struct vdev_data *vdev_data, u32 irq_index)
 static void vdev_send_eventfd(struct vdev_irq *irq_ctx)
 {
 	if (likely(irq_ctx->eventfd_ctx))
-		eventfd_signal(irq_ctx->eventfd_ctx, 1);
+		eventfd_signal(irq_ctx->eventfd_ctx);
 }
 
 /**
@@ -626,13 +626,11 @@ static int qcom_vdev_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int qcom_vdev_remove(struct platform_device *pdev)
+static void qcom_vdev_remove(struct platform_device *pdev)
 {
 	struct  vdev_data *vdev_data = dev_get_drvdata(&pdev->dev);
 
 	misc_deregister(&vdev_data->mdev);
-
-	return 0;
 }
 
 static const struct of_device_id qcom_vdev_of_match[] = {

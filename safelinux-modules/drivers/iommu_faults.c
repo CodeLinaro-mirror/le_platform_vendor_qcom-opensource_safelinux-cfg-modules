@@ -9,6 +9,23 @@
 #include "safelinux_modules_trace.h"
 
 #include "arm-smmu/arm-smmu.h"
+
+/*
+ * Linux 6.18+ renamed the SMMU context bank FSR bits to ARM_SMMU_CB_FSR_*.
+ * Keep the old names so the fault decoding below builds unchanged.
+ */
+#if defined(ARM_SMMU_CB_FSR_TF) && !defined(ARM_SMMU_FSR_TF)
+#define ARM_SMMU_FSR_TF		ARM_SMMU_CB_FSR_TF
+#define ARM_SMMU_FSR_AFF	ARM_SMMU_CB_FSR_AFF
+#define ARM_SMMU_FSR_PF		ARM_SMMU_CB_FSR_PF
+#define ARM_SMMU_FSR_EF		ARM_SMMU_CB_FSR_EF
+#define ARM_SMMU_FSR_TLBMCF	ARM_SMMU_CB_FSR_TLBMCF
+#define ARM_SMMU_FSR_TLBLKF	ARM_SMMU_CB_FSR_TLBLKF
+#define ARM_SMMU_FSR_ASF	ARM_SMMU_CB_FSR_ASF
+#define ARM_SMMU_FSR_UUT	ARM_SMMU_CB_FSR_UUT
+#define ARM_SMMU_FSR_SS		ARM_SMMU_CB_FSR_SS
+#define ARM_SMMU_FSR_MULTI	ARM_SMMU_CB_FSR_MULTI
+#endif
 #include <linux/iommu.h>
 #include <linux/kernel.h>
 #include <linux/kernfs.h>

@@ -21,20 +21,25 @@
 
 struct vfio_iommu_qcom_group {
 	struct kobject kobj;
-	struct kobject *devices_kobj;
-	struct list_head devices;
-	struct xarray pasid_array;
-	struct mutex mutex;
-	void *iommu_data;
-	void (*iommu_data_release)(void *iommu_data);
-	char *name;
-	int id;
-	struct iommu_domain *default_domain;
-	struct iommu_domain *blocking_domain;
-	struct iommu_domain *domain;
-	struct list_head entry;
-	unsigned int owner_cnt;
-	void *owner;
+        struct kobject *devices_kobj;
+        struct list_head devices;
+        struct xarray pasid_array;
+        struct mutex mutex;
+        void *iommu_data;
+        void (*iommu_data_release)(void *iommu_data);
+        char *name;
+        int id;
+        struct iommu_domain *default_domain;
+        struct iommu_domain *blocking_domain;
+        /*
+         * During a group device reset, @resetting_domain points to the physical
+         * domain, while @domain points to the attached domain before the reset.
+         */
+        struct iommu_domain *resetting_domain;
+        struct iommu_domain *domain;
+        struct list_head entry;
+        unsigned int owner_cnt;
+        void *owner;
 };
 
 static void *vfio_iommu_group_default_domain(void *group)
@@ -86,11 +91,20 @@ static long vfio_iommu_qcom_ioctl(void *data,
 static int vfio_iommu_qcom_attach_group(void *data,
 			struct iommu_group *iommu_group, enum vfio_group_type type)
 {
-	if (!vfio_iommu_group_default_domain(iommu_group))
-		return -EINVAL;
+	int ret;
+	struct iommu_domain *domain;
 
-	pr_info("%s: IOMMU: Group is = %d\n", __func__, iommu_group_id(iommu_group));
-	return 0;
+	domain = vfio_iommu_group_default_domain(iommu_group);
+	if (!domain){
+		pr_err("%s: failed to get default domain for group: %d\n", __func__, iommu_group_id(iommu_group));
+		return -EINVAL;
+	}
+	
+	ret = iommu_attach_group(domain, iommu_group);
+	if (ret)
+		pr_err("%s: failed to attach domain with group: %d\n", __func__, iommu_group_id(iommu_group));
+
+	return ret;
 }
 
 static void vfio_iommu_qcom_detach_group(void *data,
@@ -155,7 +169,7 @@ static const struct vfio_iommu_driver_ops vfio_iommu_driver_ops_qcom = {
 	.group_iommu_domain	= vfio_iommu_qcom_group_iommu_domain,
 };
 
-int __init vfio_iommu_qcom_init(void)
+static int __init vfio_iommu_qcom_init(void)
 {
 	return vfio_register_iommu_driver(&vfio_iommu_driver_ops_qcom);
 }

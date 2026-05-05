@@ -11,6 +11,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/types.h>
+#include <linux/version.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 
 /*
@@ -97,9 +98,18 @@ static int set_dump_mode(enum qcom_download_mode mode)
 	}
 
 	if (mode == QCOM_DOWNLOAD_NODUMP) {
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(7, 3, 0))
 		ret = qcom_scm_disable_sdi();
 		if (ret)
 			pr_err("dload: failed to disable SDI, ret = %d\n", ret);
+#else
+		/*
+		 * qcom_scm_disable_sdi() was made private to the SCM driver
+		 * (no longer exported) in 7.3. SDI is now disabled by the
+		 * kernel SCM driver at probe based on the "qcom,sdi-enabled"
+		 * DT property, so there is nothing to do from here.
+		 */
+#endif
 	}
 
 	dump_mode = mode;
@@ -360,12 +370,11 @@ static void __iomem *map_prop_mem(const char *propname)
 	return addr;
 }
 
-static int qcom_dload_remove(struct platform_device *pdev)
+static void qcom_dload_remove(struct platform_device *pdev)
 {
 	if (dload_dest_addr)
 		iounmap(dload_dest_addr);
 
-	return 0;
 }
 
 static int qcom_dload_probe(struct platform_device *pdev)

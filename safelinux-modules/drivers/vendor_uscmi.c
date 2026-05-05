@@ -218,7 +218,7 @@ static struct platform_driver uscmi_vendor_drv = {
 		.suppress_bind_attrs = true,
 	},
 	.probe		= uscmi_vendor_probe,
-	.remove_new	= uscmi_vendor_remove,
+	.remove	= uscmi_vendor_remove,
 };
 module_platform_driver(uscmi_vendor_drv);
 

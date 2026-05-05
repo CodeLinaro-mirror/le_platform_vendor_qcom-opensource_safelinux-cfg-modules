@@ -16,6 +16,12 @@
 #include <linux/version.h>
 #include <uapi/misc/scm_user_intf.h>
 
+
+
+#ifndef MODULE_IMPORT_NS
+#define MODULE_IMPORT_NS(ns) MODULE_INFO(import_ns, #ns)
+#endif
+
 #if (LINUX_VERSION_CODE != KERNEL_VERSION(5, 14, 0))
 #include <qcom_scm.h>
 #endif
@@ -442,9 +448,9 @@ static long scm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 	case QCOM_SCM_SVC_INFO:
 		switch(scm_data.cmd) {
-		case QCOM_SCM_INFO_GET_FEAT_VERSION_CMD:
-			scm_data.ret = qcom_scm_get_tz_feat_id_version(scm_data.args_buffer[0], NULL);
-			break;
+		//case QCOM_SCM_INFO_GET_FEAT_VERSION_CMD:
+		//	scm_data.ret = qcom_scm_get_tz_feat_id_version(scm_data.args_buffer[0], NULL);
+		//	break;
 		case  QCOM_SCM_INFO_BW_PROF_ID:
 			scm_data.ret = qcom_scm_ddrbw_profiler(scm_data.args_buffer[0],
 							       scm_data.args_buffer[1],
@@ -597,12 +603,11 @@ static int qcom_scm_intf_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int qcom_scm_intf_remove(struct platform_device *pdev)
+static void qcom_scm_intf_remove(struct platform_device *pdev)
 {
 	struct scm_dev_data *dev_data = platform_get_drvdata(pdev);
 
 	misc_deregister(&dev_data->scm_miscdev);
-	return 0;
 }
 
 static const struct of_device_id qcom_scm_intf_dt_match[] = {
@@ -624,6 +629,6 @@ static struct platform_driver qcom_scm_intf_driver = {
 };
 
 module_platform_driver(qcom_scm_intf_driver);
-MODULE_IMPORT_NS(DMA_BUF);
+MODULE_IMPORT_NS("DMA_BUF");
 MODULE_DESCRIPTION("Qualcomm Technologies, Inc. user interface SCM driver");
 MODULE_LICENSE("GPL v2");

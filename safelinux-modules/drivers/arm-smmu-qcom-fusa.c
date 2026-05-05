@@ -17,6 +17,7 @@
 #include <linux/platform_device.h>
 #include <linux/poll.h>
 #include <linux/types.h>
+#include <linux/interrupt.h>
 
 #define CREATE_TRACE_POINTS
 #include "arm-smmu-qcom-fusa.h"
@@ -1142,7 +1143,7 @@ static struct platform_driver qsmmu_fusa_driver = {
 		.of_match_table = qsmmu_fusa_of_match,
 	},
 	.probe = qsmmu_fusa_probe,
-	.remove_new = qsmmu_fusa_remove,
+	.remove = qsmmu_fusa_remove,
 };
 
 static const struct of_device_id qsmmu_fusa_test_of_match[] = {

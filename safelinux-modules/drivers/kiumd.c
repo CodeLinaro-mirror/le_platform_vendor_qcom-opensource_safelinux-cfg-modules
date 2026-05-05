@@ -12,19 +12,10 @@
 #include "safelinux_modules_trace.h"
 #include "vfio.h"
 
-#ifdef CONFIG_SAFELINUX_KERNEL
 #define kiumd_set_dma_max_seg_size(_dev, _size)				\
 ({									\
 	dma_set_max_seg_size(_dev, _size);				\
 })
-#else
-#define kiumd_set_dma_max_seg_size(_dev, _size)				\
-({									\
-	ret = dma_set_max_seg_size(_dev, _size);			\
-	if (ret)							\
-		pr_warn("%s: max_segment size not set.\n", __func__);	\
-})
-#endif
 
 #define IOVA_ZERO	((dma_addr_t)0)
 
@@ -462,7 +453,18 @@ static int kiumd_dmabuf_custom_iova_init(char __user *arg, struct file *fp)
 	}
 
 	cookie = (struct kiumd_iommu_dma_cookie *)domain->iova_cookie;
+	if (!cookie) {
+               pr_err("%s: iova_cookie is NULL for %s, domain not DMA-capable\n",
+                      __func__, dev_name(dev));
+               return -EINVAL;
+        }
+
 	iovad = &cookie->iovad;
+	if (!iovad || !iovad->granule) {
+    		dev_err(dev, "kiumd: iova_domain not initialized for device\n");
+    		return -EINVAL;
+	}
+
 	qcom_iommu_generate_resv_regions(dev, &resrvd);
 	list_for_each_entry(region, &resrvd, list) {
 		lo = iova_pfn(iovad, region->start);
@@ -617,7 +619,7 @@ static int __kiumd_dmabuf_vfio_unmap(struct kiumd_ctx *kiumd_ctx,
 	trace_kiumd_dmabuf_vfio_unmap_start(dev_name(smap->dev), smap->id, dma_addr);
 
 	if (smap->is_fixed_map) {
-		ret = kiumd_configure_dma_cookie(smap->dev, IOMMU_DMA_MSI_COOKIE,
+		ret = kiumd_configure_dma_cookie(smap->dev, IOMMU_COOKIE_DMA_MSI,
 						 dma_addr);
 		if (ret)
 			return -ENODEV;
@@ -1503,7 +1505,6 @@ static struct platform_driver kiumd_driver = {
 	.probe = kiumd_probe,
 };
 module_platform_driver(kiumd_driver);
-
-MODULE_IMPORT_NS(DMA_BUF);
+MODULE_IMPORT_NS("DMA_BUF");
 MODULE_DESCRIPTION("KIUMD");
 MODULE_LICENSE("GPL v2");

@@ -13,7 +13,7 @@
 #include <linux/platform_device.h>
 
 
-int kiumd_kgsl_probe(struct platform_device *pdev)
+static int kiumd_kgsl_probe(struct platform_device *pdev)
 {
 	struct adreno_smmu_priv *adrenodevice;
 	struct device *dev = &pdev->dev;
@@ -35,10 +35,9 @@ int kiumd_kgsl_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int kiumd_kgsl_remove(struct platform_device *pdev)
+static void kiumd_kgsl_remove(struct platform_device *pdev)
 {
 	dev_set_drvdata(&pdev->dev, NULL);
-	return 0;
 }
 
 static const struct of_device_id  kiumd_kgsl_id[] = {
