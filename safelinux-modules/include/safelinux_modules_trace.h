@@ -467,6 +467,106 @@ TRACE_EVENT(kiumd_dmabuf_vfio_map_end,
 		   __entry->id, __entry->dma_addr)
 );
 
+TRACE_EVENT(kiumd_dmabuf_map_debug,
+
+	TP_PROTO(const char *device_name, int dma_buf_fd, u64 size, int is_priv_map,
+		 int is_fixed_map, int is_ctrl_fixed_map, int is_iova_zero),
+
+	TP_ARGS(device_name, dma_buf_fd, size, is_priv_map, is_fixed_map,
+		is_ctrl_fixed_map, is_iova_zero),
+
+	TP_STRUCT__entry(
+		__string(str, device_name)
+		__field(int, dma_buf_fd)
+		__field(u64, size)
+		__field(int, is_priv_map)
+		__field(int, is_fixed_map)
+		__field(int, is_ctrl_fixed_map)
+		__field(int, is_iova_zero)
+	),
+
+	TP_fast_assign(
+		__assign_str(str, device_name);
+		__entry->dma_buf_fd = dma_buf_fd;
+		__entry->size = size;
+		__entry->is_priv_map = is_priv_map;
+		__entry->is_fixed_map = is_fixed_map;
+		__entry->is_ctrl_fixed_map = is_ctrl_fixed_map;
+		__entry->is_iova_zero = is_iova_zero;
+	),
+
+	TP_printk("dev=%s fd=%d size=%llu priv=%d fixed=%d ctrl_fixed=%d zero=%d",
+		   __get_str(str), __entry->dma_buf_fd, __entry->size,
+		   __entry->is_priv_map, __entry->is_fixed_map,
+		   __entry->is_ctrl_fixed_map, __entry->is_iova_zero)
+);
+
+TRACE_EVENT(kiumd_dmabuf_map_addr_debug,
+
+	TP_PROTO(const char *device_name, int vfio_fd, int id, unsigned long dma_addr),
+
+	TP_ARGS(device_name, vfio_fd, id, dma_addr),
+
+	TP_STRUCT__entry(
+		__string(str, device_name)
+		__field(int, vfio_fd)
+		__field(int, id)
+		__field(unsigned long, dma_addr)
+	),
+
+	TP_fast_assign(
+		__assign_str(str, device_name);
+		__entry->vfio_fd = vfio_fd;
+		__entry->id = id;
+		__entry->dma_addr = dma_addr;
+	),
+
+	TP_printk("dev=%s vfio_fd=%d id=%d dma_addr=0x%lx", __get_str(str),
+		   __entry->vfio_fd, __entry->id, __entry->dma_addr)
+);
+
+TRACE_EVENT(kiumd_dmabuf_unmap_debug,
+
+	TP_PROTO(const char *device_name, int id, u64 size, unsigned long fixed_iova,
+		 int is_priv_map, int is_fixed_map, int is_ctrl_fixed_map,
+		 int is_iova_zero, int is_kgsl_map, int is_kgsl_ctx),
+
+	TP_ARGS(device_name, id, size, fixed_iova, is_priv_map, is_fixed_map,
+		is_ctrl_fixed_map, is_iova_zero, is_kgsl_map, is_kgsl_ctx),
+
+	TP_STRUCT__entry(
+		__string(str, device_name)
+		__field(int, id)
+		__field(u64, size)
+		__field(unsigned long, fixed_iova)
+		__field(int, is_priv_map)
+		__field(int, is_fixed_map)
+		__field(int, is_ctrl_fixed_map)
+		__field(int, is_iova_zero)
+		__field(int, is_kgsl_map)
+		__field(int, is_kgsl_ctx)
+	),
+
+	TP_fast_assign(
+		__assign_str(str, device_name);
+		__entry->id = id;
+		__entry->size = size;
+		__entry->fixed_iova = fixed_iova;
+		__entry->is_priv_map = is_priv_map;
+		__entry->is_fixed_map = is_fixed_map;
+		__entry->is_ctrl_fixed_map = is_ctrl_fixed_map;
+		__entry->is_iova_zero = is_iova_zero;
+		__entry->is_kgsl_map = is_kgsl_map;
+		__entry->is_kgsl_ctx = is_kgsl_ctx;
+	),
+
+	TP_printk("dev=%s id=%d size=%llu fixed_iova=0x%lx priv=%d fixed=%d ctrl_fixed=%d zero=%d kgsl_map=%d kgsl_ctx=%d",
+		   __get_str(str), __entry->id, __entry->size, __entry->fixed_iova,
+		   __entry->is_priv_map, __entry->is_fixed_map,
+		   __entry->is_ctrl_fixed_map, __entry->is_iova_zero,
+		   __entry->is_kgsl_map, __entry->is_kgsl_ctx)
+);
+
 TRACE_EVENT(kiumd_dmabuf_vfio_unmap_start,
 
 	TP_PROTO(const char *device_name, int id, unsigned long dma_addr),

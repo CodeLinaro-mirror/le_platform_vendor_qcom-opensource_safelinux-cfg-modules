@@ -94,7 +94,7 @@ struct kiumd_iommu_dma_msi_cookie {
 
 struct kiumd_dma_heap_attachment {
 	struct device *dev;
-	struct sg_table *table;
+	struct sg_table table;
 	struct list_head list;
 	bool mapped;
 };
@@ -103,6 +103,14 @@ struct kiumd_dma_heap_attachment {
  * This is a redefinition of kernel struct - struct iommu_dma_cookie
  * We are using the iova cookie to set the IOVA, when device want to
  * map a buffer at a specific IOVA
+ *
+ * The real struct (drivers/iommu/dma-iommu.c) has more fields after
+ * iovad (flush-queue state, fq_domain, options), but this driver only
+ * ever reads ->iovad through this cast - it never allocates or sizes
+ * this struct. Kept intentionally trimmed to avoid depending on
+ * private kernel types (struct iova_fq, struct iommu_dma_options) not
+ * exposed in any header. iovad is guaranteed to be the first member
+ * of the real struct too.
  */
 
 struct kiumd_iommu_dma_cookie {
@@ -125,6 +133,20 @@ struct kiumd_iommu_dma_cookie {
 	struct iommu_domain *fq_domain;
 	/* Options for dma-iommu use */
 	struct iommu_dma_options options;
+};
+
+/*
+ * Driver-owned pending-fixed-IOVA state, keyed off the iommu domain via
+ * kiumd_set/clear/take_pending_fixed_iova(). KIUMD_IOVA_MAP_CTRL's SET
+ * stages one address here; the next plain dmabuf map call for a device on
+ * that domain consumes it (one-shot) and maps there instead of letting the
+ * kernel choose an address. This is the UMD-visible ABI the old, now-removed
+ * cookie->type/msi_iova poking used to implement.
+ */
+struct kiumd_pending_fixed_iova {
+	bool pending;
+	unsigned long iova;
+	struct mutex lock;
 };
 
 /*
@@ -276,6 +298,7 @@ struct smmu_map_data {
 		bool is_iova_zero;
 		bool is_priv_map;
 		bool is_fixed_map;
+		bool is_ctrl_fixed_map;
 	};
 
 	struct {		// KGSL details
@@ -287,6 +310,7 @@ struct smmu_map_data {
 
 	u64 size;		//Map res size
 	unsigned long iova_rb;  // iova/dma address
+	unsigned long fixed_iova;
 	struct hlist_node node;
 };
 
@@ -342,8 +366,6 @@ struct smmu_map_data *remove_smap(struct kiumd_ctx *ctx, int id);
 
 u64 kiumd_get_dmabuf_size(int dmabuf_fd);
 
-bool is_fixed_mapping(struct device *dev);
-
 struct smmu_map_data *allocate_init_smap(struct kiumd_user kiusr,
 					 struct device *dev, u64 size);
 
@@ -358,6 +380,16 @@ int kiumd_dmabuf_priv_map(struct smmu_map_data *smap);
 int kiumd_dmabuf_map(struct smmu_map_data *smap);
 
 int kiumd_mmio_map(struct smmu_map_data *smap);
+
+int kiumd_dmabuf_iommu_map(struct smmu_map_data *smap, unsigned long iova);
+
+int kiumd_dmabuf_priv_iommu_map(struct smmu_map_data *smap, unsigned long iova);
+
+void kiumd_dmabuf_iommu_unmap(struct smmu_map_data *smap, unsigned long iova);
+
+int kiumd_mmio_fixed_map(struct kiumd_smmu_mmio_ctx *ctx, unsigned long iova);
+
+void kiumd_mmio_fixed_unmap(struct kiumd_smmu_mmio_ctx *ctx, unsigned long iova);
 
 void kiumd_dmabuf_zero_unmap(struct smmu_map_data *smap);
 
@@ -375,17 +407,13 @@ int init_and_allocate_iova(struct kmem_cache *addr_cache, struct device *dev,
 			   struct smmu_map_data *smap, unsigned long max_shift,
 			   unsigned long fixed_iova, bool is_fixed_map);
 
-int kiumd_configure_dma_cookie(struct device *dev,
-				     enum iommu_domain_cookie_type cookie_type,
-				     dma_addr_t dma_addr);
+int kiumd_set_pending_fixed_iova(struct device *dev, unsigned long iova);
+
+void kiumd_clear_pending_fixed_iova(struct device *dev);
+
+bool kiumd_take_pending_fixed_iova(struct device *dev, unsigned long *iova);
 
 bool check_ptselect(struct kiumd_user *kiusr);
-struct kiumd_iommu_dma_cookie *kiumd_get_dma_cookie(struct device *dev);
-
-int kiumd_set_dma_cookie_unlocked(struct iommu_domain *domain,
-                struct kiumd_iommu_dma_cookie *cookie,
-                enum iommu_domain_cookie_type type,
-                dma_addr_t iova);
 
 struct arm_smmu_domain *kiumd_get_smmu_domain(struct device *dev);
 
@@ -405,13 +433,6 @@ int kiumd_get_pgd(struct device *dev, u64 *pgd);
 int kiumd_io_pgtable_hyp_assign_page(u32 *vmid, u64 page, u32 nr_acl_entries);
 
 int kiumd_io_pgtable_hyp_unassign_page(u32 *vmid, u64 page, u32 nr_acl_entries);
-
-int kiumd_set_dma_cookie(struct iommu_domain *domain,
-                struct kiumd_iommu_dma_cookie *cookie,
-                enum iommu_domain_cookie_type type,
-                dma_addr_t iova);
-
-int set_allocated_iova(struct device *dev, unsigned long iova);
 
 void free_iova_range(struct kmem_cache *addr_cache,
 		     struct pgtable_map *map, unsigned long iova);

@@ -55,6 +55,7 @@ struct umd_kgsl_data {
 	int num_regs;
 	struct platform_device *pdev;
 	struct device *dev;
+	struct device *staging_dev;
 	dev_t devt;
 	struct cdev cdev;
 	const char *char_dev_name;
@@ -694,28 +695,26 @@ static int umd_kgsl_plat_dev_init(char __user *arg, struct umd_kgsl_data *kgsl_d
 	return 0;
 }
 
+/*
+ * Facilitates staging or clearing a fixed IOVA for the next plain dmabuf
+ * map call on kgsl_data->dev (SET/CLEAR). The staged IOVA is consumed
+ * (one-shot) by kiumd_take_pending_fixed_iova() inside umd_kgsl_dmabuf_map().
+ */
 static int umd_platform_fixed_iova_control(char __user *arg, struct umd_kgsl_data *kgsl_data)
 {
 	struct kiumd_iova iovausr;
-	int cookie_type, ret;
-	dma_addr_t iova_usr = 0;
+	int ret = 0;
 
 	if (copy_from_user(&iovausr, arg, sizeof(struct kiumd_iova)))
 		return -EFAULT;
 
-	if (iovausr.iova_flag == KGSL_SMMU_GLOBALPT_FIXED_ADDR_CLEAR)
-		cookie_type = IOMMU_COOKIE_DMA_IOVA;
+	if (iovausr.iova_flag == KGSL_SMMU_GLOBALPT_FIXED_ADDR_SET)
+		ret = kiumd_set_pending_fixed_iova(kgsl_data->dev, iovausr.iova);
 	else
-		cookie_type = IOMMU_COOKIE_DMA_MSI;
+		kiumd_clear_pending_fixed_iova(kgsl_data->dev);
 
-	if (iovausr.iova_flag == KGSL_SMMU_GLOBALPT_FIXED_ADDR_SET) {
-		cookie_type = IOMMU_COOKIE_DMA_MSI;
-		iova_usr = iovausr.iova;
-	}
-
-	ret = kiumd_configure_dma_cookie(kgsl_data->dev, cookie_type, iova_usr);
 	if (ret)
-		pr_err("%s failed to set fixed iova\n", __func__);
+		pr_err("%s failed to set pending fixed iova\n", __func__);
 
 	return ret;
 }
@@ -725,52 +724,40 @@ static int kiumd_mmio_iommu_map(struct kiumd_smmu_mmio_map *kiusr,
 				struct kiumd_smmu_mmio_ctx *mmio_ctx,
 				struct resource *res)
 {
-	struct kiumd_iommu_dma_cookie *cookie;
-	struct iommu_domain *domain;
-	int ret, retval = 0;
 	dma_addr_t dma_addr;
-	u64 addr, size;
+	int ret;
 
-	addr = res->start;
-	size = resource_size(res);
-
-	cookie = kiumd_get_dma_cookie(dev);
-	domain = kiumd_iommu_get_dma_domain(dev);
-	if (!cookie || !domain) {
-		pr_err("%s:cookie not found\n", __func__);
-		return -EINVAL;
-	}
+	mmio_ctx->addr = res->start;
+	mmio_ctx->size = resource_size(res);
+	mmio_ctx->dev = dev;
 
 	if (kiusr->fixed_iova) {
-		mutex_lock(&cookie->mutex);
-		ret = kiumd_set_dma_cookie(domain, cookie, IOMMU_COOKIE_DMA_MSI, kiusr->iova);
+		ret = kiumd_mmio_fixed_map(mmio_ctx, kiusr->iova);
 		if (ret) {
-			mutex_unlock(&cookie->mutex);
+			pr_err("%s:Failed to map with error: %d\n", __func__, ret);
 			return -EINVAL;
 		}
+
+		kiusr->iova = mmio_ctx->iova;
+		kiusr->reg_len = mmio_ctx->size;
+		return 0;
 	}
 
-	dma_addr = dma_map_resource(dev, addr, size, 0, 0);
+	dma_addr = dma_map_resource(dev, mmio_ctx->addr, mmio_ctx->size, 0, 0);
 	ret = dma_mapping_error(dev, dma_addr);
-	if (kiusr->fixed_iova) {
-		retval = kiumd_set_dma_cookie(domain, cookie, IOMMU_COOKIE_DMA_IOVA, 0);
-		mutex_unlock(&cookie->mutex);
-	}
-
-	if (ret || retval) {
+	if (ret) {
 		pr_err("%s:Failed to map with error: %d\n", __func__, ret);
 		return -EINVAL;
 	}
 
 	kiusr->iova = dma_addr;
-	kiusr->reg_len = size;
+	kiusr->reg_len = mmio_ctx->size;
 
 	mmio_ctx->iova = dma_addr;
-	mmio_ctx->size = size;
-	mmio_ctx->dev = dev;
 
 	return ret;
 }
+
 
 static int umd_kgsl_mmio_smmu_map(char __user *arg, struct umd_kgsl_data *kgsl_data)
 {
@@ -846,6 +833,7 @@ static int umd_kgsl_dmabuf_map(char __user *arg, struct umd_kgsl_data *kgsl_data
 	struct kiumd_ctx *kiumd_ctx;
 	struct smmu_map_data *smap;
 	struct kiumd_user kiusr;
+	unsigned long pending_iova;
 	struct device *dev;
 	u64 size;
 	int ret = 0;
@@ -875,12 +863,26 @@ static int umd_kgsl_dmabuf_map(char __user *arg, struct umd_kgsl_data *kgsl_data
 		goto dmabuf_put;
 	}
 
-	if (KIUSR_IS_IOVA_ZERO(kiusr))
+	if (KIUSR_IS_IOVA_ZERO(kiusr)) {
+		smap->staging_dev = kgsl_data->staging_dev;
 		ret = kiumd_dmabuf_zero_map(smap);
-	else if (KIUSR_IS_PRIV(kiusr))
+	} else if (smap->is_fixed_map) {
+		smap->staging_dev = kgsl_data->staging_dev;
+		ret = kiumd_dmabuf_iommu_map(smap, smap->fixed_iova);
+	} else if (kiumd_take_pending_fixed_iova(dev, &pending_iova)) {
+		smap->is_ctrl_fixed_map = true;
+		smap->fixed_iova = pending_iova;
+		if (KIUSR_IS_PRIV(kiusr)) {
+			ret = kiumd_dmabuf_priv_iommu_map(smap, pending_iova);
+		} else {
+			smap->staging_dev = kgsl_data->staging_dev;
+			ret = kiumd_dmabuf_iommu_map(smap, pending_iova);
+		}
+	} else if (KIUSR_IS_PRIV(kiusr)) {
 		ret = kiumd_dmabuf_priv_map(smap);
-	else
+	} else {
 		ret = kiumd_dmabuf_map(smap);
+	}
 
 	trace_umd_kgsl_dmabuf_map(dev_name(dev), smap->kgsl_ctx.iova, size,
 							kiusr.ptselect, kiusr.pt_id);
@@ -924,8 +926,6 @@ static int umd_kgsl_dmabuf_unmap(char __user *arg, struct umd_kgsl_data *kgsl_da
 	struct iommu_domain *iommu_dom;
 	struct kiumd_user kiusr;
 	unsigned long dma_addr;
-	int ret;
-
 
 	if (copy_from_user(&kiusr, arg, sizeof(kiusr)))
 		return -EFAULT;
@@ -937,34 +937,32 @@ static int umd_kgsl_dmabuf_unmap(char __user *arg, struct umd_kgsl_data *kgsl_da
 	dma_addr = smap->is_iova_zero ?
 			IOVA_ZERO : sg_dma_address(smap->sgt_ptr->sgl);
 
-	if (smap->is_fixed_map) {
-		ret = kiumd_configure_dma_cookie(smap->dev, IOMMU_COOKIE_DMA_MSI,
-									dma_addr);
-		if (ret)
-			return -ENODEV;
-	}
-
 	trace_umd_kgsl_dmabuf_unmap(dev_name(kgsl_data->dev), dma_addr,
 				smap->size, smap->kgsl_ctx.ptselect, smap->kgsl_ctx.pt_id);
 
+	if (smap->is_kgsl_ctx)
+		clear_kgsl_map_iova(kgsl_data->addr_cache, kiumd_ctx, smap);
+
 	if (smap->is_iova_zero)
 		kiumd_dmabuf_zero_unmap(smap);
+	else if (smap->is_fixed_map || smap->is_ctrl_fixed_map)
+		kiumd_dmabuf_iommu_unmap(smap, smap->fixed_iova);
 	else if (smap->is_priv_map)
 		kiumd_dmabuf_priv_unmap(smap);
 	else
 		kiumd_dmabuf_unmap(smap);
 
-	if (smap->is_kgsl_ctx)
-		clear_kgsl_map_iova(kgsl_data->addr_cache, kiumd_ctx, smap);
+	if (smap->is_kgsl_map && !smap->is_fixed_map && !smap->is_ctrl_fixed_map) {
+		iommu_dom = kiumd_iommu_get_dma_domain(smap->dev);
+		if (!iommu_dom) {
+			dev_err(smap->dev, "%s:iommu_dom is NULL, Can't flush GPU TLB\n",
+							__func__);
+			return -EINVAL;
+		}
 
-	iommu_dom = kiumd_iommu_get_dma_domain(smap->dev);
-	if (!iommu_dom) {
-		dev_err(smap->dev, "%s:iommu_dom is NULL, Can't flush GPU TLB\n",
-			__func__);
-		return -EINVAL;
+		iommu_flush_iotlb_all(iommu_dom);
 	}
 
-	iommu_flush_iotlb_all(iommu_dom);
 	return 0;
 }
 
@@ -1415,6 +1413,7 @@ static int umd_kgsl_init(struct device *parent_dev, struct device_node *child_np
 
 	kgsl_data->pdev = child_pdev;
 	kgsl_data->dev = &child_pdev->dev;
+	kgsl_data->staging_dev = parent_dev;
 	kgsl_data->addr_cache = addr_cache;
 
 	ret = populate_resources(child_pdev, kgsl_data);

@@ -47,25 +47,30 @@ static struct device *kiumd_vfio_get_device(unsigned int vfio_fd,
 
 	file = fget(vfio_fd);
 	if (!file) {
-		pr_err("Failed to get file from vfio_fd\n");
+		pr_err("%s: fget failed for vfio_fd %u\n", __func__, vfio_fd);
 		return NULL;
 	}
 
 	*vfio_file = file;
-	if (!vfio_file_is_valid(file))
+	if (!vfio_file_is_valid(file)) {
+		pr_err("%s: vfio_fd %u is not a valid vfio file\n", __func__, vfio_fd);
 		goto close_file;
+	}
 
 	df = (struct vfio_device_file *)file->private_data;
-	if (!df)
+	if (!df) {
+		pr_err("%s: vfio_fd %u has NULL private_data\n", __func__, vfio_fd);
 		goto close_file;
+	}
 
 	vfio_dev = (struct vfio_device *)df->device;
-	if (!vfio_dev || !vfio_dev->dev)
+	if (!vfio_dev || !vfio_dev->dev) {
+		pr_err("%s: vfio_fd %u has NULL vfio_device/dev\n", __func__, vfio_fd);
 		goto close_file;
+	}
 
 	return vfio_dev->dev;
 close_file:
-	pr_err("Failed to get device from vfio_fd\n");
 	return NULL;
 }
 
@@ -87,12 +92,17 @@ static int kiumd_set_pgtbl_context(char __user *arg, struct file *fp)
 	struct device *dev;
 	int ret;
 
-	if (copy_from_user(&pgtbl_ctx, arg, sizeof(struct kiumd_user)))
+	if (copy_from_user(&pgtbl_ctx, arg, sizeof(struct kiumd_user))) {
+		pr_err("%s: copy_from_user failed\n", __func__);
 		return -EFAULT;
+	}
 
 	dev = kiumd_vfio_get_device(pgtbl_ctx.vfio_fd, &vfio_file);
-	if (!dev)
+	if (!dev) {
+		pr_err("%s: failed to get device for vfio_fd %d\n", __func__,
+		       pgtbl_ctx.vfio_fd);
 		return -EBADF;
+	}
 
 	iommu_dom = kiumd_iommu_get_dma_domain(dev);
 	if (!iommu_dom) {
@@ -139,17 +149,24 @@ static  int kiumd_perprocess_pt_alloc(char __user *arg, struct file *fp)
 	int ret;
 
 	kiumd_ctx = (struct kiumd_ctx *)fp->private_data;
-	if (copy_from_user(&kiusr, arg, sizeof(struct kiumd_user)))
+	if (copy_from_user(&kiusr, arg, sizeof(struct kiumd_user))) {
+		pr_err("%s: copy_from_user failed\n", __func__);
 		return -EFAULT;
+	}
 
 	dev = kiumd_vfio_get_device(kiusr.vfio_fd, &vfio_file);
-	if (!dev)
+	if (!dev) {
+		pr_err("%s: failed to get device for vfio_fd %d\n", __func__,
+		       kiusr.vfio_fd);
 		return -EBADF;
+	}
 
 	trace_kiumd_perprocess_pt_alloc_start(kiusr.vfio_fd);
 	smmu_dom = kiumd_get_smmu_domain(dev);
-	if (!smmu_dom)
+	if (!smmu_dom) {
+		pr_err("%s: smmu domain is NULL for dev %s\n", __func__, dev_name(dev));
 		return -EINVAL;
+	}
 
 	pgtable = kiumd_ctx->pgtable;
 	if (!pgtable)
@@ -170,6 +187,7 @@ static  int kiumd_perprocess_pt_alloc(char __user *arg, struct file *fp)
 	kiusr.ttbr0 = cfg.arm_lpae_s1_cfg.ttbr;
 	pgtbl_ctx = kzalloc(sizeof(*pgtbl_ctx), GFP_KERNEL);
 	if (!pgtbl_ctx) {
+		pr_err("%s:%d failed to allocate pgtbl_ctx\n", __func__, __LINE__);
 		ret = -EINVAL;
 		goto free_pgtable_ops;
 	}
@@ -226,18 +244,25 @@ static int kiumd_global_pgtble_set(char __user *arg, struct file *fp)
 	struct io_pgtable *pgtable;
 	struct device *dev;
 
-	if (copy_from_user(&kismmu_pproc, arg, sizeof(struct kiumd_user)))
+	if (copy_from_user(&kismmu_pproc, arg, sizeof(struct kiumd_user))) {
+		pr_err("%s: copy_from_user failed\n", __func__);
 		return -EFAULT;
+	}
 
 	trace_kiumd_global_pgtble_set_start(kismmu_pproc.vfio_fd);
 	dev = kiumd_vfio_get_device(kismmu_pproc.vfio_fd, &vfio_file);
-	if (!dev)
+	if (!dev) {
+		pr_err("%s: failed to get device for vfio_fd %d\n", __func__,
+		       kismmu_pproc.vfio_fd);
 		return -EBADF;
+	}
 
 	kiumd_ctx = (struct kiumd_ctx *)fp->private_data;
 	smmu_dom = kiumd_get_smmu_domain(dev);
-	if (!smmu_dom)
+	if (!smmu_dom) {
+		pr_err("%s: smmu domain is NULL for dev %s\n", __func__, dev_name(dev));
 		return -EINVAL;
+	}
 
 	if (!kiumd_ctx->pgtable) {
 		kiumd_ctx->pgtable = io_pgtable_ops_to_pgtable(smmu_dom->pgtbl_ops);
@@ -276,20 +301,27 @@ static int kiumd_perprocess_pgtble_set(char __user *arg)
 	struct kiumd_user kismmu_pproc;
 	struct device *dev;
 
-	if (copy_from_user(&kismmu_pproc, arg, sizeof(struct kiumd_user)))
+	if (copy_from_user(&kismmu_pproc, arg, sizeof(struct kiumd_user))) {
+		pr_err("%s: copy_from_user failed\n", __func__);
 		return -EFAULT;
+	}
 
 	trace_kiumd_perprocess_pgtble_set_start(kismmu_pproc.vfio_fd,
 						kismmu_pproc.pgtbl_ops_ptr,
 						kismmu_pproc.ttbr0,
 						kismmu_pproc.asid);
 	dev = kiumd_vfio_get_device(kismmu_pproc.vfio_fd, &vfio_file);
-	if (!dev)
+	if (!dev) {
+		pr_err("%s: failed to get device for vfio_fd %d\n", __func__,
+		       kismmu_pproc.vfio_fd);
 		return -EBADF;
+	}
 
 	smmu_dom = kiumd_get_smmu_domain(dev);
-	if (!smmu_dom)
+	if (!smmu_dom) {
+		pr_err("%s: smmu domain is NULL for dev %s\n", __func__, dev_name(dev));
 		return -EINVAL;
+	}
 
 	ki_pgtbl_ops = (struct io_pgtable_ops *)kismmu_pproc.pgtbl_ops_ptr;
 	if (!ki_pgtbl_ops) {
@@ -320,16 +352,21 @@ static int kiumd_perprocess_pgtble_free(char __user *arg, struct file *fp)
 	struct kiumd_user kiusr;
 	struct device *dev;
 
-	if (copy_from_user(&kiusr, arg, sizeof(struct kiumd_user)))
+	if (copy_from_user(&kiusr, arg, sizeof(struct kiumd_user))) {
+		pr_err("%s: copy_from_user failed\n", __func__);
 		return -EFAULT;
+	}
 
 	trace_kiumd_perprocess_pgtble_free_start(kiusr.vfio_fd,
 						 kiusr.pgtbl_ops_ptr,
 						 kiusr.ttbr0, kiusr.asid);
 	kiumd_ctx = (struct kiumd_ctx *)fp->private_data;
 	dev = kiumd_vfio_get_device(kiusr.vfio_fd, &vfio_file);
-	if (!dev)
+	if (!dev) {
+		pr_err("%s: failed to get device for vfio_fd %d\n", __func__,
+		       kiusr.vfio_fd);
 		return -EBADF;
+	}
 
 	pgtble_ctx = xa_load(&kiumd_ctx->kiumd_xa_kgsl_pt, kiusr.pt_id);
 	if (!pgtble_ctx) {
@@ -372,12 +409,17 @@ static int kiumd_manage_runtime_pm(char __user *arg)
 	struct device *dev;
 	int ret;
 
-	if (copy_from_user(&kiusr, arg, sizeof(struct kiumd_user)))
+	if (copy_from_user(&kiusr, arg, sizeof(struct kiumd_user))) {
+		pr_err("%s: copy_from_user failed\n", __func__);
 		return -EFAULT;
+	}
 
 	dev = kiumd_vfio_get_device(kiusr.vfio_fd, &vfio_file);
-	if (!dev)
+	if (!dev) {
+		pr_err("%s: failed to get device for vfio_fd %d\n", __func__,
+		       kiusr.vfio_fd);
 		return -EBADF;
+	}
 
 	switch (kiusr.pm_state) {
 	case DEV_PWR_OFF:
@@ -424,13 +466,18 @@ static int kiumd_dmabuf_custom_iova_init(char __user *arg, struct file *fp)
 	LIST_HEAD(resrvd);
 	int ret;
 
-	if (copy_from_user(&kiusr, arg, sizeof(struct kiumd_user)))
+	if (copy_from_user(&kiusr, arg, sizeof(struct kiumd_user))) {
+		pr_err("%s: copy_from_user failed\n", __func__);
 		return -EFAULT;
+	}
 
 	trace_kiumd_dmabuf_custom_iova_init_start(kiusr.vfio_fd);
 	dev = kiumd_vfio_get_device(kiusr.vfio_fd, &vfio_file);
-	if (!dev)
+	if (!dev) {
+		pr_err("%s: failed to get device for vfio_fd %d\n", __func__,
+		       kiusr.vfio_fd);
 		return -EBADF;
+	}
 
 	kiumd_ctx = (struct kiumd_ctx *)fp->private_data;
 	/*
@@ -454,10 +501,10 @@ static int kiumd_dmabuf_custom_iova_init(char __user *arg, struct file *fp)
 
 	cookie = (struct kiumd_iommu_dma_cookie *)domain->iova_cookie;
 	if (!cookie) {
-               pr_err("%s: iova_cookie is NULL for %s, domain not DMA-capable\n",
-                      __func__, dev_name(dev));
-               return -EINVAL;
-        }
+		pr_err("%s: iova_cookie is NULL for dev %s, domain not DMA-capable\n",
+		       __func__, dev_name(dev));
+		return -EINVAL;
+	}
 
 	iovad = &cookie->iovad;
 	if (!iovad || !iovad->granule) {
@@ -472,6 +519,7 @@ static int kiumd_dmabuf_custom_iova_init(char __user *arg, struct file *fp)
 		reserve_iova(iovad, lo, hi);
 	}
 
+	pr_debug("%s: dev: %s\n", __func__, dev_name(dev));
 	trace_kiumd_dmabuf_custom_iova_init_end(kiusr.vfio_fd);
 
 	return 0;
@@ -482,6 +530,7 @@ static int __kiumd_dmabuf_vfio_map(struct kiumd_ctx *kiumd_ctx,
 				   struct smmu_map_data *smap,
 				   unsigned int cmd)
 {
+	unsigned long pending_iova;
 	int ret = 0;
 
 	if (cmd == KIUMD_SMMU_MAP_BUF)
@@ -492,26 +541,50 @@ static int __kiumd_dmabuf_vfio_map(struct kiumd_ctx *kiumd_ctx,
 					     smap, kiumd_ctx->max_shift,
 					     kiusr.dma_addr, kiusr.is_fix_map);
 
-	if (ret)
+	if (ret) {
+		pr_err("%s: iova allocation failed for dev %s cmd %u, ret=%d\n",
+		       __func__, dev_name(smap->dev), cmd, ret);
 		return ret;
+	}
 
 	smap->dmabuf_ptr = dma_buf_get(kiusr.dma_buf_fd);
 	if (IS_ERR(smap->dmabuf_ptr)) {
 		ret = PTR_ERR(smap->dmabuf_ptr);
+		pr_err("%s: dma_buf_get failed for fd %d, ret=%d\n", __func__,
+		       kiusr.dma_buf_fd, ret);
 		goto iova_clear;
 	}
 
 	if (KIUSR_IS_IOVA_ZERO(kiusr)) {
 		smap->staging_dev = kiumd_ctx->staging_dev;
 		ret = kiumd_dmabuf_zero_map(smap);
+	} else if (smap->is_fixed_map) {
+		smap->staging_dev = kiumd_ctx->staging_dev;
+		ret = kiumd_dmabuf_iommu_map(smap, smap->fixed_iova);
+	} else if (kiumd_take_pending_fixed_iova(smap->dev, &pending_iova)) {
+		smap->is_ctrl_fixed_map = true;
+		smap->fixed_iova = pending_iova;
+		if (KIUSR_IS_PRIV(kiusr)) {
+			ret = kiumd_dmabuf_priv_iommu_map(smap, pending_iova);
+		} else {
+			smap->staging_dev = kiumd_ctx->staging_dev;
+			ret = kiumd_dmabuf_iommu_map(smap, pending_iova);
+		}
 	} else if (KIUSR_IS_PRIV(kiusr)) {
 		ret = kiumd_dmabuf_priv_map(smap);
 	} else {
 		ret = kiumd_dmabuf_map(smap);
 	}
 
-	if (ret)
+	trace_kiumd_dmabuf_map_debug(dev_name(smap->dev), kiusr.dma_buf_fd, smap->size,
+				     smap->is_priv_map, smap->is_fixed_map,
+				     smap->is_ctrl_fixed_map, smap->is_iova_zero);
+
+	if (ret) {
+		pr_err("%s: dmabuf map failed for dev %s fd %d size %llu, ret=%d\n",
+		       __func__, dev_name(smap->dev), kiusr.dma_buf_fd, smap->size, ret);
 		goto dmabuf_put;
+	}
 
 	ret = add_smap(kiumd_ctx, smap);
 	if (ret) {
@@ -556,47 +629,69 @@ static int kiumd_dmabuf_map_common(char __user *arg, struct file *fp,
 	int ret;
 
 	kiumd_ctx = (struct kiumd_ctx *)fp->private_data;
-	if (copy_from_user(&kiusr, arg, sizeof(kiusr)))
+	if (copy_from_user(&kiusr, arg, sizeof(kiusr))) {
+		pr_err("%s: copy_from_user failed\n", __func__);
 		return -EFAULT;
+	}
 
 	dev = kiumd_vfio_get_device(kiusr.vfio_fd, &vfio_file);
-	if (!dev)
+	if (!dev) {
+		pr_err("%s: failed to get device for vfio_fd %d\n", __func__,
+		       kiusr.vfio_fd);
 		return -EBADF;
+	}
 
 	size = kiumd_get_dmabuf_size(kiusr.dma_buf_fd);
-	if (!size)
+	if (!size) {
+		pr_err("%s: failed to get dmabuf size for fd %d\n", __func__,
+		       kiusr.dma_buf_fd);
 		return -EBADF;
+	}
 
 	if (kiusr.dma_direction < DMA_BIDIRECTIONAL ||
-	    kiusr.dma_direction > DMA_NONE)
+	    kiusr.dma_direction > DMA_NONE) {
+		pr_err("%s: invalid dma_direction %d\n", __func__, kiusr.dma_direction);
 		return -EINVAL;
+	}
 
 	trace_kiumd_dmabuf_vfio_map_start(dev_name(dev), kiusr.vfio_fd,
 					  kiusr.dma_buf_fd, kiusr.dma_attr,
 					  kiusr.dma_direction, kiusr.ptselect,
 					  kiusr.is_iova_zero, size, kiumd_ctx);
 	smap = allocate_init_smap(kiusr, dev, size);
-	if (!smap)
+	if (!smap) {
+		pr_err("%s: allocate_init_smap failed for dev %s size %llu\n",
+		       __func__, dev_name(dev), size);
 		return -ENOMEM;
+	}
 
 	mutex_lock(&kiumd_ctx->map_lock);
 	ret = __kiumd_dmabuf_vfio_map(kiumd_ctx, kiusr, smap, map_type);
 	mutex_unlock(&kiumd_ctx->map_lock);
-	if (ret)
+	if (ret) {
+		pr_err("%s: __kiumd_dmabuf_vfio_map failed for dev %s fd %d, ret=%d\n",
+		       __func__, dev_name(dev), kiusr.dma_buf_fd, ret);
 		goto smap_free;
+	}
 
 	kiusr.id = smap->id;
 	if (smap->is_iova_zero)
 		kiusr.dma_addr = (unsigned long) IOVA_ZERO;
+	else if (smap->is_fixed_map || smap->is_ctrl_fixed_map)
+		kiusr.dma_addr = smap->fixed_iova;
 	else
 		kiusr.dma_addr = (unsigned long) sg_dma_address(smap->sgt_ptr->sgl);
 
 	trace_kiumd_dmabuf_vfio_map_end(kiusr.vfio_fd, kiusr.id, kiusr.dma_addr);
 	if (copy_to_user(arg, &kiusr, sizeof(kiusr))) {
+		pr_err("%s: copy_to_user failed for dev %s id %d\n", __func__,
+		       dev_name(dev), kiusr.id);
 		ret = -EFAULT;
 		goto clean_map_res;
 	}
 
+	trace_kiumd_dmabuf_map_addr_debug(dev_name(dev), kiusr.vfio_fd, kiusr.id,
+					  kiusr.dma_addr);
 	return 0;
 
 clean_map_res:
@@ -610,23 +705,17 @@ static int __kiumd_dmabuf_vfio_unmap(struct kiumd_ctx *kiumd_ctx,
 				     struct smmu_map_data *smap)
 {
 	struct iommu_domain *iommu_dom;
-	unsigned long dma_addr;
-	int ret;
 
-	dma_addr = smap->is_iova_zero ?
-		   IOVA_ZERO : sg_dma_address(smap->sgt_ptr->sgl);
-
-	trace_kiumd_dmabuf_vfio_unmap_start(dev_name(smap->dev), smap->id, dma_addr);
-
-	if (smap->is_fixed_map) {
-		ret = kiumd_configure_dma_cookie(smap->dev, IOMMU_COOKIE_DMA_MSI,
-						 dma_addr);
-		if (ret)
-			return -ENODEV;
-	}
+	trace_kiumd_dmabuf_unmap_debug(dev_name(smap->dev), smap->id, smap->size,
+				       smap->fixed_iova, smap->is_priv_map,
+				       smap->is_fixed_map, smap->is_ctrl_fixed_map,
+				       smap->is_iova_zero, smap->is_kgsl_map,
+				       smap->is_kgsl_ctx);
 
 	if (smap->is_iova_zero)
 		kiumd_dmabuf_zero_unmap(smap);
+	else if (smap->is_fixed_map || smap->is_ctrl_fixed_map)
+		kiumd_dmabuf_iommu_unmap(smap, smap->fixed_iova);
 	else if (smap->is_priv_map)
 		kiumd_dmabuf_priv_unmap(smap);
 	else
@@ -638,7 +727,7 @@ static int __kiumd_dmabuf_vfio_unmap(struct kiumd_ctx *kiumd_ctx,
 	if (smap->iova_rb)
 		free_allocated_iova(iommu_addr_cache, kiumd_ctx, smap->iova_rb);
 
-	if (smap->is_kgsl_map || smap->is_fixed_map) {
+	if (smap->is_kgsl_map && !smap->is_fixed_map && !smap->is_ctrl_fixed_map) {
 		iommu_dom = kiumd_iommu_get_dma_domain(smap->dev);
 		if (!iommu_dom) {
 			dev_err(smap->dev, "%s:iommu_dom is NULL, Can't flush GPU TLB\n",
@@ -647,8 +736,6 @@ static int __kiumd_dmabuf_vfio_unmap(struct kiumd_ctx *kiumd_ctx,
 		}
 		iommu_flush_iotlb_all(iommu_dom);
 	}
-
-	trace_kiumd_dmabuf_vfio_unmap_end(dev_name(smap->dev), smap->id, dma_addr);
 
 	return 0;
 }
@@ -671,17 +758,24 @@ static int kiumd_dmabuf_unmap_common(char __user *arg, struct file *fp)
 	int ret;
 
 	kiumd_ctx = (struct kiumd_ctx *)fp->private_data;
-	if (copy_from_user(&kiusr, arg, sizeof(kiusr)))
+	if (copy_from_user(&kiusr, arg, sizeof(kiusr))) {
+		pr_err("%s: copy_from_user failed\n", __func__);
 		return -EFAULT;
+	}
 
 	smap = remove_smap(kiumd_ctx, kiusr.id);
-	if (!smap || smap->context)
+	if (!smap || smap->context) {
+		pr_err("%s: id %d not found in smmu_table\n", __func__, kiusr.id);
 		return -ENOENT;
+	}
 
 	guard(mutex)(&kiumd_ctx->map_lock);
 	ret = __kiumd_dmabuf_vfio_unmap(kiumd_ctx, smap);
-	if (ret)
+	if (ret) {
+		pr_err("%s: __kiumd_dmabuf_vfio_unmap failed for dev %s id %d, ret=%d\n",
+		       __func__, dev_name(smap->dev), kiusr.id, ret);
 		return ret;
+	}
 
 	return 0;
 }
@@ -698,12 +792,21 @@ static int __kiumd_mmio_vfio_map(struct kiumd_ctx *kiumd_ctx,
 		ret = init_and_allocate_iova(iommu_addr_cache, smap->dev,
 					     kiumd_ctx, smap, PAGE_SHIFT,
 					     kiusr.iova, kiusr.fixed_iova);
-	if (ret)
+	if (ret) {
+		pr_err("%s: init_and_allocate_iova failed for dev %s iova %llx, ret=%d\n",
+		       __func__, dev_name(smap->dev), kiusr.iova, ret);
 		return -EINVAL;
+	}
 
-	ret = kiumd_mmio_map(smap);
-	if (ret)
+	if (smap->is_fixed_map)
+		ret = kiumd_mmio_fixed_map(smap->context, smap->fixed_iova);
+	else
+		ret = kiumd_mmio_map(smap);
+	if (ret) {
+		pr_err("%s: mmio map failed for dev %s fixed_iova %lx, ret=%d\n",
+		       __func__, dev_name(smap->dev), smap->fixed_iova, ret);
 		goto iova_free;
+	}
 
 	ret = add_smap(kiumd_ctx, smap);
 	if (ret) {
@@ -746,29 +849,45 @@ static int kiumd_mmio_smmu_map(char __user *arg, struct file *fp)
 	int ret;
 
 	kiumd_ctx = (struct kiumd_ctx *)fp->private_data;
-	if (copy_from_user(&kiusr, arg, sizeof(kiusr)))
+	if (copy_from_user(&kiusr, arg, sizeof(kiusr))) {
+		pr_err("%s: copy_from_user failed\n", __func__);
 		return -EFAULT;
+	}
 
 	dev = kiumd_vfio_get_device(kiusr.vfio_fd, &vfio_file);
-	if (!dev)
+	if (!dev) {
+		pr_err("%s: failed to get device for vfio_fd %d\n", __func__,
+		       kiusr.vfio_fd);
 		return -EBADF;
+	}
 
 
 	reg_name = strndup_user(kiusr.reg_name, KIUMD_MAX_REG_NAME_LEN);
-	if (IS_ERR(reg_name))
+	if (IS_ERR(reg_name)) {
+		pr_err("%s: strndup_user failed for reg_name, ret=%ld\n", __func__,
+		       PTR_ERR(reg_name));
 		return PTR_ERR(reg_name);
+	}
 
-	if (!dev_is_platform(dev))
+	if (!dev_is_platform(dev)) {
+		pr_err("%s: dev %s is not a platform device\n", __func__, dev_name(dev));
 		return -EINVAL;
+	}
 
 	res = platform_get_resource_byname(to_platform_device(dev),
 					   IORESOURCE_MEM, reg_name);
-	if (!res)
+	if (!res) {
+		pr_err("%s: failed to get resource %s for dev %s\n", __func__,
+		       reg_name, dev_name(dev));
 		return -EINVAL;
+	}
 
 	smap = allocate_init_smap_mmio(kiusr, res, dev);
-	if (!smap)
+	if (!smap) {
+		pr_err("%s: allocate_init_smap_mmio failed for dev %s reg %s\n",
+		       __func__, dev_name(dev), reg_name);
 		return -ENOMEM;
+	}
 
 	trace_kiumd_mmio_smmu_map_start(kiusr.vfio_fd, kiusr.fixed_iova, kiusr.iova);
 
@@ -776,6 +895,8 @@ static int kiumd_mmio_smmu_map(char __user *arg, struct file *fp)
 	ret = __kiumd_mmio_vfio_map(kiumd_ctx, kiusr, smap);
 	mutex_unlock(&kiumd_ctx->map_lock);
 	if (ret) {
+		pr_err("%s: __kiumd_mmio_vfio_map failed for dev %s reg %s, ret=%d\n",
+		       __func__, dev_name(dev), reg_name, ret);
 		kfree(smap->context);
 		goto smap_free;
 	}
@@ -786,6 +907,8 @@ static int kiumd_mmio_smmu_map(char __user *arg, struct file *fp)
 	trace_kiumd_mmio_smmu_map_end(reg_name, kiusr.vfio_fd,  kiusr.id, kiusr.iova,
 				      kiusr.reg_len);
 	if (copy_to_user(arg, &kiusr, sizeof(kiusr))) {
+		pr_err("%s: copy_to_user failed for dev %s id %d\n", __func__,
+		       dev_name(dev), kiusr.id);
 		ret = -EFAULT;
 		goto clean_map_res;
 	}
@@ -803,10 +926,14 @@ smap_free:
 static void __kiumd_vfio_mmio_unmap(struct kiumd_ctx *kiumd_ctx,
 				   struct smmu_map_data *smap)
 {
-	kiumd_mmio_unmap(smap);
-	if (smap->is_fixed_map)
+	if (smap->is_fixed_map) {
 		free_allocated_iova(iommu_addr_cache, kiumd_ctx,
-				    smap->iova_rb);
+				    smap->context->iova);
+		kiumd_mmio_fixed_unmap(smap->context, smap->context->iova);
+		kfree(smap->context);
+	} else {
+		kiumd_mmio_unmap(smap);
+	}
 }
 
 /**
@@ -830,13 +957,17 @@ static int kiumd_mmio_smmu_unmap(char __user *arg, struct file *fp)
 	struct kiumd_ctx *kiumd_ctx;
 
 	kiumd_ctx = (struct kiumd_ctx *)fp->private_data;
-	if (copy_from_user(&kiusr, arg, sizeof(kiusr)))
+	if (copy_from_user(&kiusr, arg, sizeof(kiusr))) {
+		pr_err("%s: copy_from_user failed\n", __func__);
 		return -EFAULT;
+	}
 
 	trace_kiumd_mmio_smmu_unmap_start(kiusr.id);
 	smap = remove_smap(kiumd_ctx, kiusr.id);
-	if (!smap || !smap->context)
+	if (!smap || !smap->context) {
+		pr_err("%s: id %d not found in smmu_table\n", __func__, kiusr.id);
 		return -ENOENT;
+	}
 
 	guard(mutex)(&kiumd_ctx->map_lock);
 	__kiumd_vfio_mmio_unmap(kiumd_ctx, smap);
@@ -846,8 +977,10 @@ static int kiumd_mmio_smmu_unmap(char __user *arg, struct file *fp)
 }
 
 /**
- * kiumd_iova_ctrl - Facilitates to set the cookie type based on flag passed
- * from user space and then set cookie in dma
+ * kiumd_iova_ctrl - Facilitates staging or clearing a fixed IOVA for the
+ * next plain dmabuf map call on the given vfio device (SET/CLEAR). The
+ * staged IOVA is consumed (one-shot) by kiumd_take_pending_fixed_iova()
+ * inside __kiumd_dmabuf_vfio_map().
  *
  * Parameters:
  * @arg: user space argument pointer
@@ -857,35 +990,37 @@ static int kiumd_mmio_smmu_unmap(char __user *arg, struct file *fp)
 static int kiumd_iova_ctrl(char __user *arg)
 {
 	struct file *vfio_file __free(fput) = NULL;
-	dma_addr_t iova_usr = IOVA_ZERO;
 	struct kiumd_iova iovausr;
-	int cookie_type, ret;
 	struct device *dev;
+	int ret = 0;
 
-	if (copy_from_user(&iovausr, arg, sizeof(struct kiumd_iova)))
+	if (copy_from_user(&iovausr, arg, sizeof(struct kiumd_iova))) {
+		pr_err("%s: copy_from_user failed\n", __func__);
 		return -EFAULT;
-
-	trace_kiumd_iova_ctrl_start(iovausr.vfio_fd, iovausr.iova_flag, iovausr.iova);
-	if (iovausr.iova_flag == KGSL_SMMU_GLOBALPT_FIXED_ADDR_CLEAR)
-		cookie_type = 0;
-	else
-		cookie_type = 1;
-
-	if (iovausr.iova_flag == KGSL_SMMU_GLOBALPT_FIXED_ADDR_SET) {
-		cookie_type = 1;
-		iova_usr = iovausr.iova;
 	}
 
+	trace_kiumd_iova_ctrl_start(iovausr.vfio_fd, iovausr.iova_flag, iovausr.iova);
+
 	dev = kiumd_vfio_get_device(iovausr.vfio_fd, &vfio_file);
-	if (!dev)
+	if (!dev) {
+		pr_err("%s: failed to get device for vfio_fd %d\n", __func__,
+		       iovausr.vfio_fd);
 		return -EBADF;
+	}
 
-	ret = kiumd_configure_dma_cookie(dev, cookie_type, iova_usr);
+	if (iovausr.iova_flag == KGSL_SMMU_GLOBALPT_FIXED_ADDR_SET)
+		ret = kiumd_set_pending_fixed_iova(dev, iovausr.iova);
+	else
+		kiumd_clear_pending_fixed_iova(dev);
+
 	if (ret)
-		dev_err(dev, "%s failed to set cookie\n", __func__);
+		dev_err(dev, "%s: failed to set pending fixed iova %llx\n", __func__,
+			iovausr.iova);
 
+	printk(KERN_ERR "smmu:debug: %s: dev: %s, iova: %llx, iova_flag: %d\n", __func__, dev_name(dev),
+		 iovausr.iova, iovausr.iova_flag);
 	trace_kiumd_iova_ctrl_end(iovausr.vfio_fd);
-	return 0;
+	return ret;
 }
 
 /**
@@ -919,8 +1054,11 @@ static int kiumd_dmabuf_assign_buf(char __user *arg, struct file *fp)
 	}
 
 	dev = kiumd_vfio_get_device(kiusr.vfio_fd, &vfio_file);
-	if (!dev)
+	if (!dev) {
+		pr_err("%s: failed to get device for vfio_fd %d\n", __func__,
+		       kiusr.vfio_fd);
 		return -EBADF;
+	}
 
 	kiumd_dmabuf = dma_buf_get(kiusr.dma_buf_fd);
 	if (IS_ERR_OR_NULL(kiumd_dmabuf)) {
@@ -950,12 +1088,7 @@ static int kiumd_dmabuf_assign_buf(char __user *arg, struct file *fp)
 		goto detach;
 	}
 
-	sgt = ((struct kiumd_dma_heap_attachment *)(dmabufattach->priv))->table;
-	if (!sgt) {
-		pr_err("%s:%d sgt is NULL\n", __func__, __LINE__);
-		ret = -EINVAL;
-		goto detach;
-	}
+	sgt = &((struct kiumd_dma_heap_attachment *)(dmabufattach->priv))->table;
 
 	if (!sgt->sgl) {
 		ret = -EINVAL;
@@ -973,6 +1106,7 @@ static int kiumd_dmabuf_assign_buf(char __user *arg, struct file *fp)
 
 	smap = kzalloc(sizeof(*smap), GFP_KERNEL);
 	if (!smap) {
+		pr_err("%s:%d failed to allocate smap\n", __func__, __LINE__);
 		ret = -ENOMEM;
 		goto hyp_unassign_sg;
 	}
@@ -982,6 +1116,7 @@ static int kiumd_dmabuf_assign_buf(char __user *arg, struct file *fp)
 	smap->dmabuf_ptr = kiumd_dmabuf;
 	map_ctx = kzalloc(sizeof(*map_ctx), GFP_KERNEL);
 	if (!map_ctx) {
+		pr_err("%s:%d failed to allocate map_ctx\n", __func__, __LINE__);
 		ret = -ENOMEM;
 		goto free_smap;
 	}
@@ -1084,6 +1219,8 @@ static int kiumd_dmabuf_unassign_buf(char __user *arg, struct file *fp)
 		goto err;
 	}
 
+	pr_debug("kiumd secure unmap:sgt from attachment:%p\n",
+		 &((struct kiumd_dma_heap_attachment *)(dmabufattach->priv))->table);
 	kiumd_dmabuf = smap->dmabuf_ptr;
 	if (!kiumd_dmabuf) {
 		pr_err("%s:%d invalid params:%d\n", __func__, __LINE__, ret);
@@ -1116,8 +1253,10 @@ static int kiumd_open(struct inode *inode, struct file *filp)
 	struct kiumd_ctx *kictx;
 
 	kictx = kzalloc(sizeof(*kictx), GFP_KERNEL);
-	if (!kictx)
+	if (!kictx) {
+		pr_err("%s:%d failed to allocate kiumd_ctx\n", __func__, __LINE__);
 		return -ENOMEM;
+	}
 
 	kictx->staging_dev = misc->parent ? misc->parent : misc->this_device;
 	kictx->pt_start_iova = KIUMD_32BIT_START_IOVA;
@@ -1204,21 +1343,30 @@ static int kiumd_vfio_ctx_init(char __user *arg, struct file *fp)
 
 	trace_kiumd_vfio_ctx_init_start(kiusr.vfio_fd);
 	dev = kiumd_vfio_get_device(kiusr.vfio_fd, &vfio_file);
-	if (!dev)
+	if (!dev) {
+		pr_err("%s: failed to get device for vfio_fd %d\n", __func__,
+		       kiusr.vfio_fd);
 		return -EBADF;
+	}
 
 	np = dev_of_node(dev);
 	if (!np)
 		return -EINVAL;
 
 	guard(mutex)(&resmem->resmem_lock);
-	if (resmem->num_regions)
+	if (resmem->num_regions) {
+		dev_err(dev, "%s: reserved regions already initialized (%d)\n",
+			__func__, resmem->num_regions);
 		return -ENOMEM;
+	}
 
 	resmem->num_regions = of_property_count_elems_of_size(np,
 			      "memory-region", sizeof(phandle));
-	if (resmem->num_regions <= 0)
+	if (resmem->num_regions <= 0) {
+		dev_err(dev, "%s: no memory-region elements found (%d)\n", __func__,
+			resmem->num_regions);
 		return -EINVAL;
+	}
 
 	if (resmem->area)
 		pr_err("%s:res_mem_area repeatedly allocates memory\n", __func__);
@@ -1279,16 +1427,21 @@ static int kiumd_vfio_ctx_get_data(char __user *arg, struct file *fp)
 	if (copy_from_user(&kiusr, arg, sizeof(kiusr)))
 		return -EINVAL;
 
-	if (!resmem->num_regions || kiusr.num_regions != resmem->num_regions)
+	if (!resmem->num_regions || kiusr.num_regions != resmem->num_regions) {
+		pr_err("%s: num_regions mismatch, requested %u, have %d\n", __func__,
+		       kiusr.num_regions, resmem->num_regions);
 		return -EINVAL;
+	}
 
 	if (!kiusr.mem_info)
 		return -EINVAL;
 
 	mem_info = kcalloc(resmem->num_regions, sizeof(struct kiumd_mem_info),
 			   GFP_KERNEL);
-	if (!mem_info)
+	if (!mem_info) {
+		pr_err("%s:%d failed to allocate mem_info\n", __func__, __LINE__);
 		return -ENOMEM;
+	}
 
 	for (u64 i = 0; i < resmem->num_regions; i++) {
 		mem_info[i].size = resmem->area[i].size;
@@ -1461,8 +1614,10 @@ static int kiumd_probe(struct platform_device *pdev)
 	dma_set_mask_and_coherent(dev, DMA_BIT_MASK(48));
 	np = dev->of_node;
 	miscdev = kzalloc(sizeof(*miscdev), GFP_KERNEL);
-	if (!miscdev)
+	if (!miscdev) {
+		dev_err(dev, "%s:%d failed to allocate miscdevice\n", __func__, __LINE__);
 		return -ENOMEM;
+	}
 
 	if (!of_property_read_string(np, "qcom,dev-name", &name))
 		devname = devm_kstrdup(dev, name, GFP_KERNEL);

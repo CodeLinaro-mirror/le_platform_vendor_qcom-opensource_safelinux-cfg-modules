@@ -4,6 +4,7 @@
 #include <linux/adreno-smmu-priv.h>
 #include <linux/kiumd_common.h>
 #include <linux/pm_runtime.h>
+#include <linux/xarray.h>
 
 #define CREATE_TRACE_POINTS
 #define TRACE_SAFELINUX_COMMON
@@ -12,6 +13,9 @@
 
 DECLARE_BITMAP(global_map, KGSL_PT_MEM_PAGES);
 static DEFINE_SPINLOCK(global_map_lock);
+
+static DEFINE_XARRAY(kiumd_pending_fixed_iova_xa);
+static DEFINE_MUTEX(kiumd_pending_fixed_iova_lock);
 
 #ifdef CONFIG_DMABUF_DEBUG
 /*
@@ -69,92 +73,123 @@ struct iommu_domain *kiumd_iommu_get_dma_domain(struct device *dev)
 }
 
 /**
- * kiumd_get_dma_cookie - Provide the dma cookie for given vfio device
+ * kiumd_get_pending_state - Provide the driver-owned pending-fixed-IOVA
+ * state for the iommu domain backing the given device, allocating it on
+ * first use.
  *
  * Parameters:
  * @dev: device
  *
- * Return:  struct kiumd_iommu_dma_cookie *(cookie) upon success and NULL on failure
+ * Return: struct kiumd_pending_fixed_iova *(state) upon success and NULL on failure
  */
-struct kiumd_iommu_dma_cookie *kiumd_get_dma_cookie(struct device *dev)
+static struct kiumd_pending_fixed_iova *kiumd_get_pending_state(struct device *dev)
 {
-	struct kiumd_iommu_dma_cookie *cookie = NULL;
-	struct iommu_domain *domain = NULL;
+	struct kiumd_pending_fixed_iova *state;
+	struct iommu_domain *domain;
+	unsigned long index;
 
 	domain = kiumd_iommu_get_dma_domain(dev);
 	if (!domain) {
 		pr_err("%s:iommu domain is NULL for %s\n", __func__, dev_name(dev));
 		return NULL;
 	}
+	index = (unsigned long)domain;
 
-	cookie = (struct kiumd_iommu_dma_cookie *)domain->iova_cookie;
-	if (!cookie) {
-		pr_err("%s:cookie not found\n", __func__);
+	guard(mutex)(&kiumd_pending_fixed_iova_lock);
+	state = xa_load(&kiumd_pending_fixed_iova_xa, index);
+	if (state)
+		return state;
+
+	state = kzalloc(sizeof(*state), GFP_KERNEL);
+	if (!state) {
+		pr_err("%s:%d failed to allocate pending_fixed_iova state\n", __func__, __LINE__);
 		return NULL;
 	}
+	mutex_init(&state->lock);
 
-	return cookie;
+	if (xa_err(xa_store(&kiumd_pending_fixed_iova_xa, index, state, GFP_KERNEL))) {
+		pr_err("%s:%d failed to store pending_fixed_iova state for domain %lx\n",
+		       __func__, __LINE__, index);
+		kfree(state);
+		return NULL;
+	}
+	return state;
 }
 
 /**
- * kiumd_set_dma_cookie - Set dma cookie type and iova to given cookie type and iova
+ * kiumd_set_pending_fixed_iova - Stage a fixed IOVA for the next dmabuf map
+ * call on the given device's domain (KIUMD_IOVA_MAP_CTRL SET).
  *
  * Parameters:
- * @*cookie: iommu dma cookie
- * @type: iommu_dma_cookie_type
- * @iova: iova address
+ * @dev: device
+ * @iova: iova address to stage
  *
- * Return:  0 upon success and -EINVAL on failure
+ * Return: 0 upon success and -EINVAL on failure
  */
-
-int kiumd_set_dma_cookie(struct iommu_domain *domain,
-                                struct kiumd_iommu_dma_cookie *cookie,
-                                enum iommu_domain_cookie_type type,
-                                dma_addr_t iova)
+int kiumd_set_pending_fixed_iova(struct device *dev, unsigned long iova)
 {
-	if (!cookie || !domain) {
-		pr_err("%s:Unable to set cookie\n", __func__);
+	struct kiumd_pending_fixed_iova *state;
+
+	state = kiumd_get_pending_state(dev);
+	if (!state) {
+		pr_err("%s: failed to get pending_fixed_iova state for %s\n", __func__,
+		       dev_name(dev));
 		return -EINVAL;
 	}
 
-	domain->cookie_type = type;
-	if (type == IOMMU_COOKIE_DMA_MSI) {
-		struct kiumd_iommu_dma_msi_cookie *msi_cookie = (struct kiumd_iommu_dma_msi_cookie *)domain->msi_cookie;
-		if (!msi_cookie)
-			iommu_get_msi_cookie(domain, iova);
-		else
-			msi_cookie->msi_iova = iova;
-	}
-
+	guard(mutex)(&state->lock);
+	state->iova = iova;
+	state->pending = true;
 	return 0;
 }
 
 /**
- * kiumd_set_dma_cookie_unlocked - Calls the api to set dma cookie.
- * Cookie mutex should not be held while calling the function.
+ * kiumd_clear_pending_fixed_iova - Drop a staged fixed IOVA without
+ * consuming it (KIUMD_IOVA_MAP_CTRL CLEAR).
  *
  * Parameters:
- * @*cookie: iommu dma cookie
- * @type: iommu_dma_cookie_type
- * @iova: iova address
- *
- * Return: 0 upon success and -EINVAL on failure
+ * @dev: device
  */
-
-int kiumd_set_dma_cookie_unlocked(struct iommu_domain *domain,
-                                struct kiumd_iommu_dma_cookie *cookie,
-                                enum iommu_domain_cookie_type type,
-                                dma_addr_t iova)
+void kiumd_clear_pending_fixed_iova(struct device *dev)
 {
-	int ret = 0;
+	struct kiumd_pending_fixed_iova *state;
 
-	if (!cookie || !domain) {
-		pr_err("%s:Unable to set cookie\n", __func__);
-		return -EINVAL;
+	state = kiumd_get_pending_state(dev);
+	if (!state) {
+		pr_err("%s: failed to get pending_fixed_iova state for %s\n", __func__,
+		       dev_name(dev));
+		return;
 	}
 
-	ret = kiumd_set_dma_cookie(domain, cookie, type, iova);
-	return ret;
+	guard(mutex)(&state->lock);
+	state->pending = false;
+}
+
+/**
+ * kiumd_take_pending_fixed_iova - Read and consume (one-shot) a staged
+ * fixed IOVA, if one is pending for the given device's domain.
+ *
+ * Parameters:
+ * @dev: device
+ * @iova: out param, set to the staged iova when this returns true
+ *
+ * Return: true if a pending iova was consumed, false otherwise
+ */
+bool kiumd_take_pending_fixed_iova(struct device *dev, unsigned long *iova)
+{
+	struct kiumd_pending_fixed_iova *state;
+
+	state = kiumd_get_pending_state(dev);
+	if (!state)
+		return false;
+
+	guard(mutex)(&state->lock);
+	if (!state->pending)
+		return false;
+
+	*iova = state->iova;
+	state->pending = false;
+	return true;
 }
 
 /**
@@ -205,8 +240,12 @@ int kiumd_iommu_custom_iova_init(struct device *dev)
 	}
 
 	cookie = (struct kiumd_iommu_dma_cookie *)domain->iova_cookie;
+	if (!cookie) {
+		pr_err("%s: iova_cookie is NULL for %s, domain not DMA-capable\n",
+		       __func__, dev_name(dev));
+		return -EINVAL;
+	}
 	iovad = &cookie->iovad;
-
 	qcom_iommu_generate_resv_regions(dev, &resrvd);
 	list_for_each_entry(region, &resrvd, list) {
 		lo = iova_pfn(iovad, region->start);
@@ -314,30 +353,6 @@ static int insert_iova(struct pgtable_map *pgtable_ctx,
 	return 0;
 }
 
-int kiumd_configure_dma_cookie(struct device *dev,
-				     enum iommu_domain_cookie_type cookie_type,
-				     dma_addr_t dma_addr)
-{
-	struct kiumd_iommu_dma_cookie *cookie;
-	struct iommu_domain *domain;
-	int ret;
-
-	cookie = kiumd_get_dma_cookie(dev);
-	domain = kiumd_iommu_get_dma_domain(dev);
-	if (!cookie || !domain) {
-		pr_err("%s failed to get cookie\n", __func__);
-		return -EINVAL;
-	}
-
-	ret = kiumd_set_dma_cookie_unlocked(domain, cookie, cookie_type, dma_addr);
-	if (ret) {
-		pr_err("%s %d failed to set cookie\n", __func__, __LINE__);
-		return -EINVAL;
-	}
-
-	return 0;
-}
-
 static struct iova_domain *kiumd_get_iova_domain(struct device *dev)
 {
 	struct kiumd_iommu_dma_cookie *cookie = NULL;
@@ -351,12 +366,11 @@ static struct iova_domain *kiumd_get_iova_domain(struct device *dev)
 	}
 
 	cookie = (struct kiumd_iommu_dma_cookie *)domain->iova_cookie;
-	 if (!cookie) {
-               pr_err("%s: iova_cookie is NULL for device, domain not DMA-capable\n",
-                      __func__);
-               return NULL;
-       }
-
+	if (!cookie) {
+		pr_err("%s: iova_cookie is NULL for %s, domain not DMA-capable\n",
+		       __func__, dev_name(dev));
+		return NULL;
+	}
 	iovad = &cookie->iovad;
 
 	return iovad;
@@ -434,14 +448,20 @@ unsigned long alloc_iova_range(struct kmem_cache *addr_cache, struct device *dev
 	/* fix allocation path */
 	if (is_fix_map) {
 		start_iova = fixed_iova;
-		if (start_iova + size > ptable_ctx->end_iova)
+		if (start_iova + size > ptable_ctx->end_iova) {
+			pr_err("%s: fixed_iova %lx size %zu exceeds end_iova %lx for dev %s\n",
+			       __func__, start_iova, size, ptable_ctx->end_iova, dev_name(dev));
 			return result;
+		}
 
 		node = rb_first(&ptable_ctx->rbtree);
 		while (node) {
 			entry = rb_entry(node, struct iommu_addr_entry, rbnode);
 			if ((start_iova < entry->base_addr + entry->size) &&
 							(start_iova + size > entry->base_addr)) {
+				pr_err("%s: fixed_iova %lx size %zu overlaps existing entry %lx/%lu for dev %s\n",
+				       __func__, start_iova, size, entry->base_addr,
+				       entry->size, dev_name(dev));
 				return result;
 			}
 			node = rb_next(node);
@@ -452,8 +472,11 @@ unsigned long alloc_iova_range(struct kmem_cache *addr_cache, struct device *dev
 
 	/* Dynamic allocation path */
 	start_iova = align_iova(dev, ptable_ctx->start_iova, size, max_shift);
-	if (start_iova == ULONG_MAX)
+	if (start_iova == ULONG_MAX) {
+		pr_err("%s: align_iova failed for dev %s size %zu\n", __func__,
+		       dev_name(dev), size);
 		return result;
+	}
 
 	node = rb_first(&ptable_ctx->rbtree);
 	while (node) {
@@ -464,22 +487,31 @@ unsigned long alloc_iova_range(struct kmem_cache *addr_cache, struct device *dev
 
 		start_iova = entry->base_addr + entry->size;
 		start_iova = align_iova(dev, start_iova, size, max_shift);
-		if (start_iova == ULONG_MAX)
+		if (start_iova == ULONG_MAX) {
+			pr_err("%s: align_iova failed for dev %s size %zu\n", __func__,
+			       dev_name(dev), size);
 			return result;
+		}
 
 		node = rb_next(node);
 	}
 
-	if (start_iova + size > ptable_ctx->end_iova)
+	if (start_iova + size > ptable_ctx->end_iova) {
+		pr_err("%s: no space left for dev %s size %zu, end_iova %lx\n", __func__,
+		       dev_name(dev), size, ptable_ctx->end_iova);
 		return result;
+	}
 
 dynamic_alloc:
 	new_entry = alloc_iommu_addr_entry(addr_cache, start_iova, size);
 	if (!new_entry)
 		return result;
 
-	if (insert_iova(ptable_ctx, new_entry) != 0)
+	if (insert_iova(ptable_ctx, new_entry) != 0) {
+		pr_err("%s: insert_iova failed for dev %s iova %lx\n", __func__,
+		       dev_name(dev), start_iova);
 		return result;
+	}
 
 	result = start_iova;
 	return result;
@@ -854,6 +886,8 @@ void clean_map(struct kmem_cache *addr_cache, struct kiumd_ctx *kiumd_ctx,
 	guard(mutex)(&kiumd_ctx->map_lock);
 	if (smap->is_iova_zero)
 		kiumd_dmabuf_zero_unmap(smap);
+	else if (smap->is_fixed_map || smap->is_ctrl_fixed_map)
+		kiumd_dmabuf_iommu_unmap(smap, smap->fixed_iova);
 	else if (smap->is_priv_map)
 		kiumd_dmabuf_priv_unmap(smap);
 	else
@@ -899,6 +933,8 @@ static u64 get_map_offset_global(u64 size)
 		bit = bitmap_find_next_zero_area(map, KGSL_PT_MEM_PAGES,
 						 IOVA_ZERO, size_in_pages, 0);
 		if (unlikely(bit >= KGSL_PT_MEM_PAGES)) {
+			pr_err("%s: no free region for size 0x%llx in global map\n",
+			       __func__, size);
 			spin_unlock(&global_map_lock);
 			return 0;
 		}
@@ -997,8 +1033,10 @@ static unsigned long alloc_iova_range_contiguous(struct kmem_cache *addr_cache,
 
 	spin_unlock(&ptable_ctx->kgsl_rbtree_lock);
 	// If no region found, return failure
-	if (!available_start)
+	if (!available_start) {
+		pr_err("%s: no available iova region for size %lu\n", __func__, size);
 		return 0;
+	}
 
 	new_entry = alloc_iommu_addr_entry(addr_cache,
 					   available_start, size);
@@ -1006,7 +1044,12 @@ static unsigned long alloc_iova_range_contiguous(struct kmem_cache *addr_cache,
 		return 0;
 
 	spin_lock(&ptable_ctx->kgsl_rbtree_lock);
-	insert_iova(ptable_ctx, new_entry);
+	if (insert_iova(ptable_ctx, new_entry) != 0) {
+		pr_err("%s: insert_iova failed for iova %lx\n", __func__, available_start);
+		free_iommu_addr_entry(addr_cache, new_entry);
+		spin_unlock(&ptable_ctx->kgsl_rbtree_lock);
+		return 0;
+	}
 	ptable_ctx->last_allocated_end = available_start + size;
 	spin_unlock(&ptable_ctx->kgsl_rbtree_lock);
 	return available_start;
@@ -1058,8 +1101,7 @@ int set_kgsl_map_iova(struct kmem_cache *addr_cache, struct kiumd_ctx *kiumd_ctx
 {
 	struct device *dev = smap->dev;
 	u64 size = smap->size;
-	u64 iova = 0;
-	int ret = 0;
+	u64 iova;
 
 	if (kiusr.ptselect == KGSL_DEFAULT_PT)
 		smap->is_kgsl_map = true;
@@ -1084,13 +1126,7 @@ int set_kgsl_map_iova(struct kmem_cache *addr_cache, struct kiumd_ctx *kiumd_ctx
 	smap->kgsl_ctx.ptselect = kiusr.ptselect;
 	smap->kgsl_ctx.pt_id = kiusr.pt_id;
 	smap->kgsl_ctx.iova = iova;
-
-	ret = kiumd_configure_dma_cookie(dev, IOMMU_COOKIE_DMA_MSI, iova);
-	if (ret) {
-		dev_err(dev, "Failed to set cookie for the GPU device\n");
-		(void)clear_kgsl_map_iova(addr_cache, kiumd_ctx, smap);
-		return -EINVAL;
-	}
+	smap->fixed_iova = iova;
 
 	return 0;
 }
@@ -1116,40 +1152,21 @@ struct smmu_map_data *remove_smap(struct kiumd_ctx *ctx, int id)
 
 }
 
-int set_allocated_iova(struct device *dev, unsigned long iova)
-{
-	struct kiumd_iommu_dma_cookie *cookie;
-	struct iommu_domain *domain;
-	int ret;
-
-	cookie = kiumd_get_dma_cookie(dev);
-	domain = kiumd_iommu_get_dma_domain(dev);
-	if (!cookie || !domain) {
-		pr_err("%s failed to get cookie\n", __func__);
-		return -EINVAL;
-	}
-
-	ret = kiumd_set_dma_cookie_unlocked(domain, cookie, IOMMU_COOKIE_DMA_MSI, iova);
-	if (ret)
-		pr_err("%s failed to set cookie\n", __func__);
-
-	return ret;
-}
-
 int init_and_allocate_iova(struct kmem_cache *addr_cache, struct device *dev,
 			   struct kiumd_ctx *kiumd_ctx,
 			   struct smmu_map_data *smap, unsigned long max_shift,
 			   unsigned long fixed_iova, bool is_fixed_map)
 {
-	unsigned long iova = 0;
-	int ret = 0;
+	unsigned long iova;
 
 	if (!kiumd_ctx->pgtable_ctx) {
 		guard(mutex)(&kiumd_ctx->managed_rbtree_lock);
 		if (!kiumd_ctx->pgtable_ctx) {
 			kiumd_ctx->pgtable_ctx = kzalloc(sizeof(struct pgtable_map), GFP_KERNEL);
-			if (!kiumd_ctx->pgtable_ctx)
+			if (!kiumd_ctx->pgtable_ctx) {
+				pr_err("%s:%d failed to allocate pgtable_ctx\n", __func__, __LINE__);
 				return -ENOMEM;
+			}
 
 			kiumd_ctx->pgtable_ctx->rbtree = RB_ROOT;
 			kiumd_ctx->pgtable_ctx->start_iova = kiumd_ctx->pt_start_iova;
@@ -1167,12 +1184,7 @@ int init_and_allocate_iova(struct kmem_cache *addr_cache, struct device *dev,
 
 	smap->is_fixed_map = true;
 	smap->iova_rb  = iova;
-	ret = kiumd_configure_dma_cookie(dev, IOMMU_COOKIE_DMA_MSI, iova);
-	if (ret < 0) {
-		pr_err("%s: Failed to set the iova.\n", __func__);
-		free_allocated_iova(addr_cache, kiumd_ctx, iova);
-		return -ENOMEM;
-	}
+	smap->fixed_iova = iova;
 
 	return 0;
 }
@@ -1194,34 +1206,16 @@ u64 kiumd_get_dmabuf_size(int dmabuf_fd)
 	return size;
 }
 
-/**
- * @Brief: This function facilitates to check the fixed iova mapping  by
- * checking the cookie type for the device.
- *
- * Parameters:
- * @dev: pointer for device structure
- *
- * Returns true/false
- */
-bool is_fixed_mapping(struct device *dev)
-{
-	struct iommu_domain *domain;
-
-	domain = kiumd_iommu_get_dma_domain(dev);
-	if (domain && domain->cookie_type == IOMMU_COOKIE_DMA_MSI)
-			return true;
-
-	return false;
-}
-
 struct smmu_map_data *allocate_init_smap(struct kiumd_user kiusr,
 					 struct device *dev, u64 size)
 {
 	struct smmu_map_data *smap = NULL;
 
 	smap = kzalloc(sizeof(*smap), GFP_KERNEL);
-	if (!smap)
+	if (!smap) {
+		dev_err(dev, "%s:%d failed to allocate smap\n", __func__, __LINE__);
 		return NULL;
+	}
 
 	smap->dev = dev;
 	smap->size = size;
@@ -1230,7 +1224,6 @@ struct smmu_map_data *allocate_init_smap(struct kiumd_user kiusr,
 
 	smap->is_priv_map = KIUSR_IS_PRIV(kiusr);
 	smap->is_iova_zero = KIUSR_IS_IOVA_ZERO(kiusr);
-	smap->is_fixed_map = is_fixed_mapping(smap->dev);
 
 	return smap;
 }
@@ -1243,24 +1236,28 @@ struct smmu_map_data *allocate_init_smap_mmio(struct  kiumd_smmu_mmio_map kiusr,
 	struct smmu_map_data *smap = NULL;
 
 	smap = kzalloc(sizeof(*smap), GFP_KERNEL);
-	if (!smap)
+	if (!smap) {
+		dev_err(dev, "%s:%d failed to allocate smap\n", __func__, __LINE__);
 		return NULL;
+	}
 
 	mmio_ctx = kzalloc(sizeof(*mmio_ctx), GFP_KERNEL);
 	if (!mmio_ctx) {
+		dev_err(dev, "%s:%d failed to allocate mmio_ctx\n", __func__, __LINE__);
 		kfree(smap);
 		return NULL;
 	}
 
 	mmio_ctx->size = resource_size(res);
 	mmio_ctx->addr = res->start;
+	mmio_ctx->dev = dev;
 	smap->context = mmio_ctx;
 	smap->dev = dev;
 	smap->is_fixed_map = kiusr.iova && kiusr.fixed_iova;
 	return smap;
 }
 
-static int kiumd_iommu_zero_map(struct smmu_map_data *smap)
+static int kiumd_iommu_map_sg_at(struct smmu_map_data *smap, unsigned long iova)
 {
 	struct iommu_domain *iommu_dom = NULL;
 	u64 mapped_size = 0;
@@ -1272,15 +1269,18 @@ static int kiumd_iommu_zero_map(struct smmu_map_data *smap)
 		prot = IOMMU_CACHE | IOMMU_READ | IOMMU_WRITE;
 
 	iommu_dom = kiumd_iommu_get_dma_domain(smap->dev);
-	if (!iommu_dom)
+	if (!iommu_dom) {
+		dev_err(smap->dev, "%s:iommu domain is NULL\n", __func__);
 		return -EINVAL;
+	}
 
 	kiumd_mangle_sg_table(smap->sgt_ptr);
-	mapped_size = iommu_map_sg(iommu_dom, IOVA_ZERO, smap->sgt_ptr->sgl,
+	mapped_size = iommu_map_sg(iommu_dom, iova, smap->sgt_ptr->sgl,
 				   smap->sgt_ptr->orig_nents, prot, GFP_ATOMIC);
 
 	if (smap->size != mapped_size) {
-		dev_err(smap->dev, "%s:iommu_map_sg failed\n", __func__);
+		dev_err(smap->dev, "%s:iommu_map_sg failed, iova %lx requested %llu mapped %llu\n",
+			__func__, iova, smap->size, mapped_size);
 		return -EFAULT;
 	}
 
@@ -1315,7 +1315,7 @@ int kiumd_dmabuf_zero_map(struct smmu_map_data *smap)
 	 * dma_buf_map_attachment_unlocked and then take the sg list
 	 * and map it at iova - 0x0
 	 */
-	ret = kiumd_iommu_zero_map(smap);
+	ret = kiumd_iommu_map_sg_at(smap, IOVA_ZERO);
 	if (ret)
 		goto fail_attachment;
 
@@ -1328,6 +1328,206 @@ fail_attach:
 	dma_buf_detach(smap->dmabuf_ptr, dmabufattach);
 	return ret;
 }
+
+/**
+ * kiumd_dmabuf_iommu_map - Map a dmabuf at a caller-chosen fixed IOVA.
+ *
+ * Attaches the dmabuf to smap->staging_dev (never the real target device)
+ * purely to obtain a physical sg_table via the DMA-API, then maps that
+ * sg_table into the real device's IOMMU domain at @iova via iommu_map_sg().
+ * Attaching/mapping on the real device instead would trigger its own,
+ * independent DMA-API IOVA allocation that is thrown away in favor of
+ * @iova, wasting/leaking that device's IOVA space on every call.
+ *
+ * Parameters:
+ * @smap: mapping metadata; smap->staging_dev must already be set
+ * @iova: target fixed IOVA
+ *
+ * Return: 0 upon success, negative errno on failure
+ */
+int kiumd_dmabuf_iommu_map(struct smmu_map_data *smap, unsigned long iova)
+{
+	struct dma_buf_attachment *dmabufattach;
+	struct sg_table *sgt;
+	int ret;
+
+	dmabufattach = dma_buf_attach(smap->dmabuf_ptr, smap->staging_dev);
+	if (IS_ERR(dmabufattach)) {
+		dev_err(smap->dev, "%s:attach failed error:%ld\n",
+			__func__, PTR_ERR(dmabufattach));
+		return PTR_ERR(dmabufattach);
+	}
+
+	smap->dmabufattach = dmabufattach;
+	sgt = dma_buf_map_attachment_unlocked(dmabufattach, smap->dma_dir);
+	if (IS_ERR(sgt)) {
+		dev_err(smap->dev, "%s:map failed error:%ld\n",
+			__func__, PTR_ERR(sgt));
+		ret = PTR_ERR(sgt);
+		goto fail_attach;
+	}
+
+	smap->sgt_ptr = sgt;
+	ret = kiumd_iommu_map_sg_at(smap, iova);
+	if (ret)
+		goto fail_attachment;
+
+	return 0;
+
+fail_attachment:
+	dma_buf_unmap_attachment_unlocked(dmabufattach, sgt,
+					  smap->dma_dir);
+fail_attach:
+	dma_buf_detach(smap->dmabuf_ptr, dmabufattach);
+	return ret;
+}
+
+/**
+ * kiumd_dmabuf_priv_iommu_map - Map a privileged dmabuf at a caller-chosen
+ * fixed IOVA.
+ *
+ * Attaches on smap->dev directly (unlike kiumd_dmabuf_iommu_map(), no
+ * staging device is needed here: dma_buf_attach() only duplicates the
+ * buffer's physical sg_table - it never touches the DMA-API/IOMMU
+ * allocator, regardless of which device it's called with. That only
+ * happens in dma_buf_map_attachment_unlocked()/map_dma_buf(), which this
+ * function deliberately avoids, the same way kiumd_dmabuf_priv_map() does,
+ * because map_dma_buf() hardcodes attrs=0 and so can never honor
+ * DMA_ATTR_PRIVILEGED/DMA_ATTR_SKIP_CPU_SYNC.
+ *
+ * Parameters:
+ * @smap: mapping metadata
+ * @iova: target fixed IOVA
+ *
+ * Return: 0 upon success, negative errno on failure
+ */
+int kiumd_dmabuf_priv_iommu_map(struct smmu_map_data *smap, unsigned long iova)
+{
+	struct kiumd_dma_heap_attachment *dmaheapattachment;
+	struct dma_buf_attachment *dmabufattach;
+	struct sg_table *sgt;
+	int ret;
+
+	dmabufattach = dma_buf_attach(smap->dmabuf_ptr, smap->dev);
+	if (IS_ERR(dmabufattach)) {
+		dev_err(smap->dev, "%s:attach failed error:%ld\n",
+			__func__, PTR_ERR(dmabufattach));
+		return PTR_ERR(dmabufattach);
+	}
+	smap->dmabufattach = dmabufattach;
+
+	dmaheapattachment = (struct kiumd_dma_heap_attachment *)dmabufattach->priv;
+	sgt = &dmaheapattachment->table;
+	if (!sgt->sgl) {
+		dev_err(smap->dev, "%s:sglist is NULL\n", __func__);
+		ret = -EINVAL;
+		goto fail_attach;
+	}
+	smap->sgt_ptr = sgt;
+
+	ret = kiumd_iommu_map_sg_at(smap, iova);
+	if (ret)
+		goto fail_attach;
+
+	return 0;
+
+fail_attach:
+	dma_buf_detach(smap->dmabuf_ptr, dmabufattach);
+	return ret;
+}
+
+/**
+ * kiumd_dmabuf_iommu_unmap - Undo a kiumd_dmabuf_iommu_map() mapping.
+ *
+ * Parameters:
+ * @smap: mapping metadata
+ * @iova: the fixed IOVA that was passed to kiumd_dmabuf_iommu_map()
+ */
+void kiumd_dmabuf_iommu_unmap(struct smmu_map_data *smap, unsigned long iova)
+{
+	struct iommu_domain *iommu_dom;
+	u64 unmapped_size;
+
+	iommu_dom = kiumd_iommu_get_dma_domain(smap->dev);
+	if (!iommu_dom) {
+		dev_err(smap->dev, "%s:iommu domain is NULL\n", __func__);
+		return;
+	}
+
+	unmapped_size = iommu_unmap(iommu_dom, iova, smap->size);
+	if (unmapped_size != smap->size)
+		dev_err(smap->dev, "%s:iommu_unmap unmapped %llu\n",
+			__func__, unmapped_size);
+
+	iommu_flush_iotlb_all(iommu_dom);
+
+	if (!smap->is_priv_map)
+		dma_buf_unmap_attachment_unlocked(smap->dmabufattach, smap->sgt_ptr,
+						  smap->dma_dir);
+	dma_buf_detach(smap->dmabuf_ptr, smap->dmabufattach);
+	dma_buf_put(smap->dmabuf_ptr);
+}
+
+/**
+ * kiumd_mmio_fixed_map - Map an MMIO resource at a caller-chosen fixed IOVA
+ * directly via the IOMMU API, bypassing dma_map_resource()/the DMA-API IOVA
+ * allocator entirely.
+ *
+ * Parameters:
+ * @ctx: mmio context (addr/size/dev must already be set)
+ * @iova: target fixed IOVA
+ *
+ * Return: 0 upon success, negative errno on failure
+ */
+int kiumd_mmio_fixed_map(struct kiumd_smmu_mmio_ctx *ctx, unsigned long iova)
+{
+	struct iommu_domain *iommu_dom;
+	int ret;
+
+	iommu_dom = kiumd_iommu_get_dma_domain(ctx->dev);
+	if (!iommu_dom) {
+		dev_err(ctx->dev, "%s:iommu domain is NULL\n", __func__);
+		return -EINVAL;
+	}
+
+	ret = iommu_map(iommu_dom, iova, ctx->addr, ctx->size,
+			IOMMU_MMIO | IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+	if (ret) {
+		dev_err(ctx->dev, "%s:iommu_map failed error:%d\n", __func__, ret);
+		return ret;
+	}
+
+	ctx->iova = iova;
+	return 0;
+}
+
+/**
+ * kiumd_mmio_fixed_unmap - Undo a kiumd_mmio_fixed_map() mapping.
+ *
+ * Parameters:
+ * @ctx: mmio context
+ * @iova: the fixed IOVA that was passed to kiumd_mmio_fixed_map()
+ */
+void kiumd_mmio_fixed_unmap(struct kiumd_smmu_mmio_ctx *ctx, unsigned long iova)
+{
+	struct iommu_domain *iommu_dom;
+	size_t unmapped_size;
+
+	iommu_dom = kiumd_iommu_get_dma_domain(ctx->dev);
+	if (!iommu_dom) {
+		dev_err(ctx->dev, "%s:iommu domain is NULL\n", __func__);
+		return;
+	}
+
+	unmapped_size = iommu_unmap(iommu_dom, iova, ctx->size);
+	if (unmapped_size != ctx->size)
+		dev_err(ctx->dev, "%s:iommu_unmap unmapped %zu\n",
+			__func__, unmapped_size);
+
+	iommu_flush_iotlb_all(iommu_dom);
+}
+
+
 
 int kiumd_dmabuf_priv_map(struct smmu_map_data *smap)
 {
@@ -1345,8 +1545,8 @@ int kiumd_dmabuf_priv_map(struct smmu_map_data *smap)
 	smap->dmabufattach = dmabufattach;
 
 	dmaheapattachment = (struct kiumd_dma_heap_attachment *)dmabufattach->priv;
-	sgt = dmaheapattachment->table;
-	if (!sgt) {
+	sgt = &dmaheapattachment->table;
+	if (!sgt->sgl) {
 		dev_err(smap->dev, "%s:sglist is NULL\n", __func__);
 		ret = -EINVAL;
 		goto fail_attach;
@@ -1399,10 +1599,16 @@ fail_attach:
 
 int kiumd_mmio_map(struct smmu_map_data *smap)
 {
+	int ret;
+
 	smap->context->iova = dma_map_resource(smap->dev,
 			      smap->context->addr, smap->context->size, 0, 0);
-	return dma_mapping_error(smap->dev, smap->context->iova);
+	ret = dma_mapping_error(smap->dev, smap->context->iova);
+	if (ret)
+		dev_err(smap->dev, "%s: dma_map_resource failed for addr %llx size %zu, ret=%d\n",
+			__func__, (u64)smap->context->addr, smap->context->size, ret);
 
+	return ret;
 }
 
 void kiumd_dmabuf_zero_unmap(struct smmu_map_data *smap)
@@ -1411,14 +1617,18 @@ void kiumd_dmabuf_zero_unmap(struct smmu_map_data *smap)
 	u64 unmapped_size = 0;
 
 	iommu_dom = kiumd_iommu_get_dma_domain(smap->dev);
-	if (!iommu_dom)
+	if (!iommu_dom) {
+		dev_err(smap->dev, "%s:iommu domain is NULL\n", __func__);
 		return;
+	}
 	unmapped_size = iommu_unmap(iommu_dom, IOVA_ZERO, smap->size);
 	if (unmapped_size != smap->size) {
 		dev_err(smap->dev, "%s:iommu_unmap unmapped %llu\n",
 			__func__, unmapped_size);
 	}
 
+	dma_buf_unmap_attachment_unlocked(smap->dmabufattach, smap->sgt_ptr,
+					  smap->dma_dir);
 	dma_buf_detach(smap->dmabuf_ptr, smap->dmabufattach);
 	dma_buf_put(smap->dmabuf_ptr);
 }
@@ -1481,8 +1691,10 @@ int kiumd_io_pgtable_hyp_assign_page(u32 *vmid, u64 page, u32 nr_acl_entries)
 
 	dst_vmids = kcalloc((nr_acl_entries + 1), sizeof(*dst_vmids),
 			    GFP_KERNEL);
-	if (!dst_vmids)
+	if (!dst_vmids) {
+		pr_err("%s:%d failed to allocate dst_vmids\n", __func__, __LINE__);
 		return -ENOMEM;
+	}
 
 	i = 0;
 	dst_vmids[i].vmid = QCOM_SCM_VMID_HLOS;
@@ -1575,14 +1787,20 @@ int kiumd_hyp_unassign_sg(struct sg_table *sgt, int *source_vm_list,
 	int ret = 0;
 	int i = 0;
 
-	if (source_nelems <= 0)
+	if (source_nelems <= 0) {
+		pr_err("%s: source_nelems invalid: %d\n", __func__, source_nelems);
 		return -EINVAL;
+	}
 
-	if (!sgt)
+	if (!sgt) {
+		pr_err("%s: sgt is NULL\n", __func__);
 		return -EINVAL;
+	}
 
-	if (!sgt->sgl)
+	if (!sgt->sgl) {
+		pr_err("%s: sgt->sgl is NULL\n", __func__);
 		return -EINVAL;
+	}
 
 	trace_kiumd_hyp_unassign_sg_start(sgt);
 	sg = sgt->sgl;
@@ -1650,17 +1868,23 @@ int kiumd_hyp_assign_sg(struct sg_table *sgt, int *dest_vm_list,
 		return -EINVAL;
 	}
 
-	if (!sgt)
+	if (!sgt) {
+		pr_err("%s: sgt is NULL\n", __func__);
 		return -EINVAL;
+	}
 
 	trace_kiumd_hyp_assign_sg_start(sgt);
 	sg = sgt->sgl;
-	if (!sg)
+	if (!sg) {
+		pr_err("%s: sgt->sgl is NULL\n", __func__);
 		return -EINVAL;
+	}
 
 	dst_vmids = kcalloc(dest_nelems, sizeof(*dst_vmids), GFP_KERNEL);
-	if (!dst_vmids)
+	if (!dst_vmids) {
+		pr_err("%s:%d failed to allocate dst_vmids\n", __func__, __LINE__);
 		return -ENOMEM;
+	}
 
 	for (int i = 0; i < dest_nelems; i++) {
 		dst_vmids[i].vmid = dest_vm_list[i];
@@ -1720,11 +1944,14 @@ int kiumd_acl_to_vmid_perms_list(unsigned int nr_acl_entries,
 	}
 
 	vmids = kmalloc_array(nr_acl_entries, sizeof(*vmids), GFP_KERNEL);
-	if (!vmids)
+	if (!vmids) {
+		pr_err("%s:%d failed to allocate vmids\n", __func__, __LINE__);
 		return -ENOMEM;
+	}
 
 	perms = kmalloc_array(nr_acl_entries, sizeof(*perms), GFP_KERNEL);
 	if (!perms) {
+		pr_err("%s:%d failed to allocate perms\n", __func__, __LINE__);
 		kfree(vmids);
 		return -ENOMEM;
 	}
