@@ -559,8 +559,12 @@ static int __kiumd_dmabuf_vfio_map(struct kiumd_ctx *kiumd_ctx,
 		smap->staging_dev = kiumd_ctx->staging_dev;
 		ret = kiumd_dmabuf_zero_map(smap);
 	} else if (smap->is_fixed_map) {
-		smap->staging_dev = kiumd_ctx->staging_dev;
-		ret = kiumd_dmabuf_iommu_map(smap, smap->fixed_iova);
+		if (KIUSR_IS_PRIV(kiusr)) {
+			ret = kiumd_dmabuf_priv_iommu_map(smap, smap->fixed_iova);
+		} else {
+			smap->staging_dev = kiumd_ctx->staging_dev;
+			ret = kiumd_dmabuf_iommu_map(smap, smap->fixed_iova);
+		}
 	} else if (kiumd_take_pending_fixed_iova(smap->dev, &pending_iova)) {
 		smap->is_ctrl_fixed_map = true;
 		smap->fixed_iova = pending_iova;
@@ -1017,8 +1021,6 @@ static int kiumd_iova_ctrl(char __user *arg)
 		dev_err(dev, "%s: failed to set pending fixed iova %llx\n", __func__,
 			iovausr.iova);
 
-	printk(KERN_ERR "smmu:debug: %s: dev: %s, iova: %llx, iova_flag: %d\n", __func__, dev_name(dev),
-		 iovausr.iova, iovausr.iova_flag);
 	trace_kiumd_iova_ctrl_end(iovausr.vfio_fd);
 	return ret;
 }

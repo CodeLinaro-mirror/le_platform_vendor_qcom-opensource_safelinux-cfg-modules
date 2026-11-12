@@ -542,3 +542,46 @@ struct mem_buf_dma_buf_ops qcom_sg_buf_ops = {
 	}
 };
 EXPORT_SYMBOL_GPL(qcom_sg_buf_ops);
+
+/**
+ * qcom_sg_ops_is_dmabuf - Check whether a dma_buf was exported via
+ * qcom_sg_buf_ops. qcom_system_heap, qcom_secure_system_heap and
+ * qcom_carveout_heap all export through this same ops struct, so this
+ * covers all three.
+ */
+bool qcom_sg_ops_is_dmabuf(struct dma_buf *dmabuf)
+{
+	return dmabuf && dmabuf->ops == &qcom_sg_buf_ops.dma_ops;
+}
+EXPORT_SYMBOL(qcom_sg_ops_is_dmabuf);
+
+/**
+ * qcom_sg_ops_get_sgtable - Return the physical sg_table backing a
+ * qcom_sg_ops-exported attachment, without going through .map_dma_buf().
+ *
+ * The returned table is owned by @attachment (allocated in qcom_sg_attach(),
+ * freed in qcom_sg_detach()) and is only valid for as long as the caller
+ * holds its own attachment.
+ *
+ * Parameters:
+ * @attachment: an attachment for which qcom_sg_ops_is_dmabuf() is true
+ * @table: set to the attachment's physical sg_table on success
+ *
+ * Return: 0 on success, negative errno on failure
+ */
+int qcom_sg_ops_get_sgtable(struct dma_buf_attachment *attachment,
+			    struct sg_table **table)
+{
+	struct dma_heap_attachment *a;
+
+	if (!attachment || !qcom_sg_ops_is_dmabuf(attachment->dmabuf))
+		return -EINVAL;
+
+	a = attachment->priv;
+	if (!a || !a->table)
+		return -EINVAL;
+
+	*table = a->table;
+	return 0;
+}
+EXPORT_SYMBOL(qcom_sg_ops_get_sgtable);

@@ -287,6 +287,7 @@ struct smmu_map_data {
 
 	struct {		// Dma buf details
 		struct sg_table *sgt_ptr;
+		bool owns_sgt;	// sgt_ptr is kiumd's own copy, free it on unmap
 		struct dma_buf *dmabuf_ptr;
 		struct dma_buf_attachment *dmabufattach;
 		int dma_dir;

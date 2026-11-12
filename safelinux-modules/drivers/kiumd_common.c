@@ -11,6 +11,16 @@
 
 #include "safelinux_modules_trace.h"
 
+/* Exported by mmhab-drv (os/linux/hab_mem_linux.c) */
+extern bool hab_mem_is_hab_dmabuf(struct dma_buf *dmabuf);
+extern int hab_mem_get_pages(struct dma_buf *dmabuf, struct page ***pages,
+			      unsigned long *npages);
+
+/* Exported by qcom_sg_ops.c (same Kbuild pass, no cross-module symvers needed) */
+extern bool qcom_sg_ops_is_dmabuf(struct dma_buf *dmabuf);
+extern int qcom_sg_ops_get_sgtable(struct dma_buf_attachment *attachment,
+				    struct sg_table **table);
+
 DECLARE_BITMAP(global_map, KGSL_PT_MEM_PAGES);
 static DEFINE_SPINLOCK(global_map_lock);
 
@@ -1332,15 +1342,33 @@ fail_attach:
 /**
  * kiumd_dmabuf_iommu_map - Map a dmabuf at a caller-chosen fixed IOVA.
  *
- * Attaches the dmabuf to smap->staging_dev (never the real target device)
- * purely to obtain a physical sg_table via the DMA-API, then maps that
- * sg_table into the real device's IOMMU domain at @iova via iommu_map_sg().
- * Attaching/mapping on the real device instead would trigger its own,
- * independent DMA-API IOVA allocation that is thrown away in favor of
- * @iova, wasting/leaking that device's IOVA space on every call.
+ * Three exporters are known to reach this path:
+ *
+ * - HAB-exported dmabufs: hab_mem_map_dma_buf() internally performs a real
+ *   dma_map_sg() on the attaching device whenever that device's name
+ *   contains "vfio_" (true for every kiumd target device), regardless of
+ *   which device is used to attach - so going through the public DMA-BUF
+ *   map API would reintroduce the same swiotlb/IOVA hazards this function
+ *   exists to avoid. HAB has no existing sg_table to borrow - only a raw
+ *   page list via hab_mem_get_pages() - so one is built here
+ *   (smap->owns_sgt = true).
+ *
+ * - qcom_sg_ops-exported dmabufs (qcom_system_heap, qcom_secure_system_heap,
+ *   qcom_carveout_heap - all three export through the same qcom_sg_buf_ops)
+ *   and default system_heap-exported dmabufs: dma_buf_attach() already
+ *   populates attachment->priv with a real, exporter-owned physical
+ *   sg_table with no DMA-API/IOMMU involvement, obtained safely via
+ *   qcom_sg_ops_get_sgtable() (qcom_sg_ops case) or by reading
+ *   kiumd_common.h's dma_heap_attachment mirror directly (default
+ *   system_heap case). Both are used as-is, not copied (smap->owns_sgt =
+ *   false): kiumd_dmabuf_iommu_unmap() leaves them alone and the exporter's
+ *   own .detach() frees them when dma_buf_detach() runs, which avoids
+ *   paying for a kzalloc()+sg_alloc_table()+copy of a table iommu_map_sg()
+ *   never needed to own in the first place - iommu_map_sg() only reads
+ *   sg_phys()/length from each entry, it never modifies the table.
  *
  * Parameters:
- * @smap: mapping metadata; smap->staging_dev must already be set
+ * @smap: mapping metadata
  * @iova: target fixed IOVA
  *
  * Return: 0 upon success, negative errno on failure
@@ -1348,35 +1376,91 @@ fail_attach:
 int kiumd_dmabuf_iommu_map(struct smmu_map_data *smap, unsigned long iova)
 {
 	struct dma_buf_attachment *dmabufattach;
+	struct kiumd_dma_heap_attachment *dmaheapattachment;
 	struct sg_table *sgt;
-	int ret;
+	struct sg_table *copy_sgt;
+	struct scatterlist *copy_sg;
+	struct page **hab_pages;
+	unsigned long hab_npages;
+	bool owns_sgt;
+	int ret, i;
 
-	dmabufattach = dma_buf_attach(smap->dmabuf_ptr, smap->staging_dev);
+	dmabufattach = dma_buf_attach(smap->dmabuf_ptr, smap->dev);
 	if (IS_ERR(dmabufattach)) {
 		dev_err(smap->dev, "%s:attach failed error:%ld\n",
 			__func__, PTR_ERR(dmabufattach));
 		return PTR_ERR(dmabufattach);
 	}
-
 	smap->dmabufattach = dmabufattach;
-	sgt = dma_buf_map_attachment_unlocked(dmabufattach, smap->dma_dir);
-	if (IS_ERR(sgt)) {
-		dev_err(smap->dev, "%s:map failed error:%ld\n",
-			__func__, PTR_ERR(sgt));
-		ret = PTR_ERR(sgt);
-		goto fail_attach;
+
+	if (hab_mem_is_hab_dmabuf(smap->dmabuf_ptr)) {
+		ret = hab_mem_get_pages(smap->dmabuf_ptr, &hab_pages, &hab_npages);
+		if (ret) {
+			dev_err(smap->dev, "%s:hab_mem_get_pages failed error:%d\n",
+				__func__, ret);
+			goto fail_attach;
+		}
+
+		copy_sgt = kzalloc(sizeof(*copy_sgt), GFP_KERNEL);
+		if (!copy_sgt) {
+			dev_err(smap->dev, "%s:hab copy_sgt alloc failed npages:%lu\n",
+				__func__, hab_npages);
+			ret = -ENOMEM;
+			goto fail_attach;
+		}
+
+		ret = sg_alloc_table(copy_sgt, hab_npages, GFP_KERNEL);
+		if (ret) {
+			dev_err(smap->dev, "%s:hab sg_alloc_table failed error:%d npages:%lu\n",
+				__func__, ret, hab_npages);
+			kfree(copy_sgt);
+			goto fail_attach;
+		}
+
+		copy_sg = copy_sgt->sgl;
+		for (i = 0; i < hab_npages; i++) {
+			sg_set_page(copy_sg, hab_pages[i], PAGE_SIZE, 0);
+			copy_sg = sg_next(copy_sg);
+		}
+
+		sgt = copy_sgt;
+		owns_sgt = true;
+	} else if (qcom_sg_ops_is_dmabuf(smap->dmabuf_ptr)) {
+		ret = qcom_sg_ops_get_sgtable(dmabufattach, &sgt);
+		if (ret) {
+			dev_err(smap->dev, "%s:qcom_sg_ops_get_sgtable failed error:%d\n",
+				__func__, ret);
+			goto fail_attach;
+		}
+		owns_sgt = false;
+	} else {
+		dmaheapattachment = (struct kiumd_dma_heap_attachment *)dmabufattach->priv;
+		if (!dmaheapattachment) {
+			dev_err(smap->dev, "%s:dma_heap attachment priv is NULL\n",
+				__func__);
+			ret = -EINVAL;
+			goto fail_attach;
+		}
+		sgt = &dmaheapattachment->table;
+		owns_sgt = false;
 	}
 
 	smap->sgt_ptr = sgt;
+	smap->owns_sgt = owns_sgt;
 	ret = kiumd_iommu_map_sg_at(smap, iova);
-	if (ret)
-		goto fail_attachment;
+	if (ret) {
+		dev_err(smap->dev, "%s:kiumd_iommu_map_sg_at failed error:%d iova:0x%lx\n",
+			__func__, ret, iova);
+		goto fail_free_table;
+	}
 
 	return 0;
 
-fail_attachment:
-	dma_buf_unmap_attachment_unlocked(dmabufattach, sgt,
-					  smap->dma_dir);
+fail_free_table:
+	if (owns_sgt) {
+		sg_free_table(sgt);
+		kfree(sgt);
+	}
 fail_attach:
 	dma_buf_detach(smap->dmabuf_ptr, dmabufattach);
 	return ret;
@@ -1424,6 +1508,7 @@ int kiumd_dmabuf_priv_iommu_map(struct smmu_map_data *smap, unsigned long iova)
 		goto fail_attach;
 	}
 	smap->sgt_ptr = sgt;
+	smap->owns_sgt = false;
 
 	ret = kiumd_iommu_map_sg_at(smap, iova);
 	if (ret)
@@ -1438,6 +1523,16 @@ fail_attach:
 
 /**
  * kiumd_dmabuf_iommu_unmap - Undo a kiumd_dmabuf_iommu_map() mapping.
+ *
+ * Frees smap->sgt_ptr only when smap->owns_sgt is set. kiumd_dmabuf_iommu_map()
+ * sets that only for the HAB case, where it had to build its own sg_table
+ * from a raw page list; for the qcom_sg_ops/default system_heap cases,
+ * smap->sgt_ptr is the exporter's own live sg_table (borrowed, not copied),
+ * freed independently by the exporter's own .detach() when dma_buf_detach()
+ * runs below - freeing it here too would be a double free. Either way, the
+ * real DMA-API mapping was never created in the first place (iommu_map_sg()
+ * talks to the IOMMU driver directly), so there is nothing to undo via
+ * dma_buf_unmap_attachment() regardless.
  *
  * Parameters:
  * @smap: mapping metadata
@@ -1461,9 +1556,10 @@ void kiumd_dmabuf_iommu_unmap(struct smmu_map_data *smap, unsigned long iova)
 
 	iommu_flush_iotlb_all(iommu_dom);
 
-	if (!smap->is_priv_map)
-		dma_buf_unmap_attachment_unlocked(smap->dmabufattach, smap->sgt_ptr,
-						  smap->dma_dir);
+	if (smap->owns_sgt) {
+		sg_free_table(smap->sgt_ptr);
+		kfree(smap->sgt_ptr);
+	}
 	dma_buf_detach(smap->dmabuf_ptr, smap->dmabufattach);
 	dma_buf_put(smap->dmabuf_ptr);
 }

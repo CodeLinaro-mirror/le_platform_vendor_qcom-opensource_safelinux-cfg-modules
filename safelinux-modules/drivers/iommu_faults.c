@@ -343,7 +343,16 @@ static struct device_fault_info *create_device_fault_info(struct device *dev,
 static void unregister_device_fault(struct iommu_fault_entry *entry)
 {
 	dev_info(entry->dev, "removing fault handler, sysfs entry deleted\n");
-	iommu_set_fault_handler(entry->domain, NULL, NULL);
+	/*
+	 * Not iommu_set_fault_handler(domain, NULL, NULL): its
+	 * double-registration guard checks domain->handler without
+	 * distinguishing "clearing" from "double-registering", so it
+	 * WARN_ON()s and no-ops on every clear. handler/handler_token are
+	 * plain struct iommu_domain fields (not unioned, not behind an
+	 * exported accessor), so clear them directly instead.
+	 */
+	entry->domain->handler = NULL;
+	entry->domain->handler_token = NULL;
 	synchronize_rcu();
 	sysfs_remove_file(entry->device_obj, &entry->fault_info->fault_attr.attr);
 	kernfs_put(entry->fault_info->kn);

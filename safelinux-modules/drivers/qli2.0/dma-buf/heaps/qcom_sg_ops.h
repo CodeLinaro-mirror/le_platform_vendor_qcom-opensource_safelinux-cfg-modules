@@ -82,4 +82,8 @@ struct mem_buf_vmperm *qcom_sg_lookup_vmperm(struct dma_buf *dmabuf);
 
 extern struct mem_buf_dma_buf_ops qcom_sg_buf_ops;
 
+bool qcom_sg_ops_is_dmabuf(struct dma_buf *dmabuf);
+int qcom_sg_ops_get_sgtable(struct dma_buf_attachment *attachment,
+			    struct sg_table **table);
+
 #endif /* _QCOM_SG_OPS_H */
