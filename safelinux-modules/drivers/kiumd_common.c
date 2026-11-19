@@ -1640,8 +1640,18 @@ int kiumd_dmabuf_priv_map(struct smmu_map_data *smap)
 	}
 	smap->dmabufattach = dmabufattach;
 
-	dmaheapattachment = (struct kiumd_dma_heap_attachment *)dmabufattach->priv;
-	sgt = &dmaheapattachment->table;
+	if (qcom_sg_ops_is_dmabuf(smap->dmabuf_ptr)) {
+		ret = qcom_sg_ops_get_sgtable(dmabufattach, &sgt);
+		if (ret) {
+			dev_err(smap->dev, "%s:qcom_sg_ops_get_sgtable failed error:%d\n",
+				__func__, ret);
+			goto fail_attach;
+		}
+	} else {
+		dmaheapattachment = (struct kiumd_dma_heap_attachment *)dmabufattach->priv;
+		sgt = &dmaheapattachment->table;
+	}
+
 	if (!sgt->sgl) {
 		dev_err(smap->dev, "%s:sglist is NULL\n", __func__);
 		ret = -EINVAL;
