@@ -469,60 +469,46 @@ TRACE_EVENT(kiumd_dmabuf_vfio_map_end,
 
 TRACE_EVENT(kiumd_dmabuf_vfio_unmap_start,
 
-	TP_PROTO(const char *device_name, int vfio_fd, int dma_buf_fd,
-		 unsigned long dma_addr, int dma_attr, int dma_direction, int ptselect,
-		 int is_iova_zero, size_t size, void *kiumd_ctx),
+	TP_PROTO(const char *device_name, int id, unsigned long dma_addr),
 
-	TP_ARGS(device_name, vfio_fd, dma_buf_fd, dma_addr, dma_attr, dma_direction,
-		ptselect, is_iova_zero, size, kiumd_ctx),
+	TP_ARGS(device_name, id, dma_addr),
 
 	TP_STRUCT__entry(
 		__string(str, device_name)
-		__field(int, vfio_fd)
-		__field(int, dma_buf_fd)
+		__field(int, id)
 		__field(unsigned long, dma_addr)
-		__field(int, dma_attr)
-		__field(int, dma_direction)
-		__field(int, ptselect)
-		__field(int, is_iova_zero)
-		__field(size_t, size)
-		__field(void *, kiumd_ctx)
 	),
 
 	TP_fast_assign(
 		__assign_str(str, device_name);
-		__entry->vfio_fd = vfio_fd;
-		__entry->dma_buf_fd = dma_buf_fd;
+		__entry->id = id;
 		__entry->dma_addr = dma_addr;
-		__entry->dma_attr = dma_attr;
-		__entry->dma_direction = dma_direction;
-		__entry->ptselect = ptselect;
-		__entry->is_iova_zero = is_iova_zero;
-		__entry->size = size;
-		__entry->kiumd_ctx = kiumd_ctx;
 	),
 
-	TP_printk("device_name=%s, vfio_fd=%d, dma_buf_fd=%d, dma_addr=0x%lx, dma_attr=%d, dma_direction=%d, ptselect=%d, is_iova_zero=%d size=%zu kiumd_ctx=%p",
-		   __get_str(str), __entry->vfio_fd, __entry->dma_buf_fd, __entry->dma_addr,
-		   __entry->dma_attr, __entry->dma_direction, __entry->ptselect,
-		   __entry->is_iova_zero, __entry->size, __entry->kiumd_ctx)
+	TP_printk("device_name=%s, map_id=%d, dma_addr=0x%lx",
+		   __get_str(str), __entry->id, __entry->dma_addr)
 );
 
 TRACE_EVENT(kiumd_dmabuf_vfio_unmap_end,
 
-	TP_PROTO(int vfio_fd),
+	TP_PROTO(const char *device_name, int id, unsigned long dma_addr),
 
-	TP_ARGS(vfio_fd),
+	TP_ARGS(device_name, id, dma_addr),
 
 	TP_STRUCT__entry(
-		__field(int, vfio_fd)
+		__string(str, device_name)
+		__field(int, id)
+		__field(unsigned long, dma_addr)
 	),
 
 	TP_fast_assign(
-		__entry->vfio_fd = vfio_fd;
+		__assign_str(str, device_name);
+		__entry->id = id;
+		__entry->dma_addr = dma_addr;
 	),
 
-	TP_printk("vfio_fd=%d", __entry->vfio_fd)
+	TP_printk("device_name=%s, map_id=%d, dma_addr=0x%lx",
+		   __get_str(str), __entry->id, __entry->dma_addr)
 );
 
 TRACE_EVENT(kiumd_iova_ctrl_start,
@@ -791,24 +777,19 @@ TRACE_EVENT(kiumd_mmio_smmu_map_end,
 
 TRACE_EVENT(kiumd_mmio_smmu_unmap_start,
 
-	TP_PROTO(int vfio_fd, __u64 iova, int id),
+	TP_PROTO(int id),
 
-	TP_ARGS(vfio_fd, iova, id),
+	TP_ARGS(id),
 
 	TP_STRUCT__entry(
-		__field(int, vfio_fd)
-		__field(__u64, iova)
 		__field(int, id)
 	),
 
 	TP_fast_assign(
-		__entry->vfio_fd =  vfio_fd;
-		__entry->iova = iova;
 		__entry->id = id;
 	),
 
-	TP_printk("vfio_fd=%d, iova=%llx, id=%d", __entry->vfio_fd, __entry->iova,
-		  __entry->id)
+	TP_printk("map_id = %d", __entry->id)
 );
 
 TRACE_EVENT(kiumd_mmio_smmu_unmap_end,
@@ -825,7 +806,7 @@ TRACE_EVENT(kiumd_mmio_smmu_unmap_end,
 		__entry->id = id;
 	),
 
-	TP_printk("id=%d", __entry->id)
+	TP_printk("map_id = %d", __entry->id)
 );
 
 TRACE_EVENT(kiumd_vfio_ctx_init_start,
@@ -976,6 +957,33 @@ TRACE_EVENT(umd_kgsl_perprocess_pgtble_set,
 
 
 #endif    // TRACE_SAFELINUX_COMMON
+
+#if defined(TRACE_SAFELINUX_IOMMU_FAULTS)
+TRACE_EVENT(iommu_fault,
+	TP_PROTO(const char *dev_name, const char *event,
+		 u64 iova, u32 fsr, u32 fsynr1, int flags),
+	TP_ARGS(dev_name, event, iova, fsr, fsynr1, flags),
+	TP_STRUCT__entry(
+		__string(dev_name,	dev_name)
+		__string(event,		event)
+		__field(u64,		iova)
+		__field(u32,		fsr)
+		__field(u32,		fsynr1)
+		__field(int,		flags)
+	),
+	TP_fast_assign(
+		__assign_str(dev_name, dev_name);
+		__assign_str(event,    event);
+		__entry->iova   = iova;
+		__entry->fsr    = fsr;
+		__entry->fsynr1 = fsynr1;
+		__entry->flags  = flags;
+	),
+	TP_printk("dev=%s event=%s iova=0x%llx fsr=0x%08x fsynr1=0x%08x flags=0x%x",
+		  __get_str(dev_name), __get_str(event),
+		  __entry->iova, __entry->fsr, __entry->fsynr1, __entry->flags)
+);
+#endif /* TRACE_SAFELINUX_IOMMU_FAULTS */
 #endif /* TRACE_SAFELINUX_MODULES */
 
 /* This part must be outside protection */
