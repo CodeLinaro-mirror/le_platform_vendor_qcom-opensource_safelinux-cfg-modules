@@ -19,6 +19,16 @@
 #include <linux/types.h>
 #include <linux/mm.h>
 #include <linux/of_platform.h>
+/*
+ * Downstream kernels export qcom_scm_ddrbw_profiler() via qcom_scm_addon.h;
+ * QLI kernels without the addon export it from qcom_scm.h instead. Include it
+ * before scm_user_intf.h so that header can override shared SCM defines.
+ */
+#if __has_include(<linux/firmware/qcom/qcom_scm_addon.h>)
+#include <linux/firmware/qcom/qcom_scm_addon.h>
+#else
+#include <linux/firmware/qcom/qcom_scm.h>
+#endif
 #include <uapi/misc/scm_user_intf.h>
 #include <linux/firmware/qcom/qcom_tzmem.h>
 #include <linux/of_device.h>
@@ -28,9 +38,7 @@
 #include <linux/version.h>
 
 #include "profiler.h"
-#if (LINUX_VERSION_CODE == KERNEL_VERSION(6, 6, 33))
-#include <linux/firmware/qcom/qcom_scm_addon.h>
-#endif
+
 #define PROFILER_DEV			"profiler"
 
 static struct class *driver_class;
